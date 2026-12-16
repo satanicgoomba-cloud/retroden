@@ -268,7 +268,13 @@ export function makePackageMedia(system, labelMaterial) {
   const inst = instance(entry);
   const g = new THREE.Group(); g.add(inst.root);
   let labelMesh = inst.find(entry.label || 'label');
-  if (labelMesh && labelMesh.isMesh) labelMesh.material = labelMaterial;
+  if (labelMesh && labelMesh.isMesh) {
+    // glTF UVs are top-down; label textures are drawn bottom-up. Flip once per instance (geometry is shared).
+    labelMesh.geometry = labelMesh.geometry.clone();
+    const uv = labelMesh.geometry.attributes.uv;
+    if (uv && entry.labelFlip !== false) { for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i)); uv.needsUpdate = true; }
+    labelMesh.material = labelMaterial;
+  }
   else { labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.06), labelMaterial); labelMesh.position.fromArray(entry.labelPosition || [0, 0.05, 0.01]); g.add(labelMesh); }
   labelMesh.name = 'label';
   const bb = new THREE.Box3().setFromObject(g), s = bb.getSize(new THREE.Vector3());
