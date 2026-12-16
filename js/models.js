@@ -491,8 +491,8 @@ export function makeDiscInTray(labelMaterial) {
 }
 
 // ---------------------------------------------------------------- label art
-export function labelCanvas(title, sys, img, systemName) {
-  const W = 512, H = 400;
+export function labelCanvas(title, sys, img, systemName, aspect = 1.28) {
+  const W = 512, H = Math.round(W / Math.min(3, Math.max(0.4, aspect || 1.28)));
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const g = c.getContext('2d');
   const hue = [...title].reduce((a, ch) => a + ch.charCodeAt(0), 0) % 360;

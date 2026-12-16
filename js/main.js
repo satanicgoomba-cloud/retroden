@@ -372,8 +372,10 @@ function homePads(con, force) { // controllers rest in front of their console
     if (!force && pad.placed && pad.group.position.distanceTo(cp) < 1.6) return;
     scene.add(pad.group);
     // beside the console (left, right, then in front), on whatever it's sitting on
-    const side = i % 2 ? 1 : -1, row = Math.floor(i / 2);
-    const lp = new THREE.Vector3(side * (w / 2 + 0.1 + row * 0.15), 0.3, d * 0.1);
+    // ports run left to right, so the first half go left (port 1 outermost) and the rest right: cords never cross
+    const half = Math.ceil(n / 2), side = i < half ? -1 : 1, row = side < 0 ? half - 1 - i : i - half;
+    if (!pad.width) { const s = new THREE.Box3().setFromObject(pad.group).getSize(_v1); pad.width = Math.max(0.08, Math.min(0.25, Math.max(s.x, s.z))); }
+    const lp = new THREE.Vector3(side * (w / 2 + 0.03 + pad.width * (row + 0.5) + row * 0.03), 0.3, d * 0.1);
     const wp = con.group.localToWorld(lp);
     const top = groundAt(wp), conY = con.group.getWorldPosition(_v1).y;
     if (Math.abs(top - conY) > 0.05) { lp.set(side * 0.1, 0.3, d / 2 + 0.1); con.group.localToWorld(wp.copy(lp)); }
@@ -409,7 +411,7 @@ function updateHardware(now) {
       con.cable.update(_a, _b);
       if (con.plug && !held && _a.distanceTo(_b) > 6) { unplug(con); toast(`${con.m.name}'s AV cable came out — it's too far from the TV.`); }
     }
-    for (const pad of con.pads) if (pad.cord) { con.m.padPorts[pad.index].getWorldPosition(_a); pad.group.localToWorld(_b.copy(pad.cordAt)); pad.cord.update(_a, _b); }
+    for (const pad of con.pads) if (pad.cord) { con.m.padPorts[pad.index].getWorldPosition(_a); pad.group.localToWorld(_b.copy(pad.cordAt)); pad.cord.update(_a, _b, Math.min(con.group.position.y, pad.group.getWorldPosition(_v1).y)); }
   }
 }
 function updateSelfScreen(con, now) {
@@ -647,6 +649,19 @@ function thumbUrl(sys, name) {
   const safe = name.replace(/[&*/:`<>?\\|"]/g, '_');
   return `https://raw.githubusercontent.com/libretro-thumbnails/${repo}/master/Named_Boxarts/${encodeURIComponent(safe)}.png`;
 }
+// libretro-thumbnails stores some art as git symlinks; raw.githubusercontent serves those as a text file holding the target's name
+async function loadThumb(sys, name) {
+  const url = thumbUrl(sys, name);
+  const img = await loadImg(url);
+  if (img) return img;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    const target = (await r.text()).trim();
+    if (target.length > 300 || !/\.png$/i.test(target) || target.includes('\n')) return null;
+    return await loadImg(new URL(target.split('/').map(encodeURIComponent).join('/'), url).href);
+  } catch { return null; }
+}
 async function loadLabel(cart) {
   if (cart.labelState) return;
   cart.labelState = 'loading'; labelLoads++;
@@ -657,8 +672,8 @@ async function loadLabel(cart) {
     let img = null;
     if (g.label) img = await loadImg(helper.file('custom', g.label));
     if (!img && g.labelUrl) img = await loadImg(g.labelUrl);
-    if (!img && navigator.onLine) img = await loadImg(thumbUrl(sys, g.name));
-    const t = new THREE.CanvasTexture(M.labelCanvas(g.name, sys, img, sys.label));
+    if (!img && navigator.onLine) img = await loadThumb(sys, g.name);
+    const t = new THREE.CanvasTexture(M.labelCanvas(g.name, sys, img, sys.label, cart.group.userData.labelAspect));
     t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
     matl = new THREE.MeshStandardMaterial({ map: t, roughness: 0.45 });
     labelCache.set(k, matl);
@@ -1221,9 +1236,11 @@ async function buildWorld() {
   for (let i = 0; i < 10; i++) extraSpots.push([-1.6 + (i % 5) * 0.4, 0.42, 0.45 + Math.floor(i / 5) * 0.2, 0]);
   const kindOf = (s) => HW.HARDWARE[s]?.kind || 'console';
   let ci = 0, hi = 0, ai = 0;
+  const takenPos = (state?.items || []).filter((o) => o.kind === 'console' && o.pos).map((o) => o.pos);
   for (const system of sysOrder) {
-    const kind = kindOf(system);
-    const spot = kind === 'handheld' ? extraSpots[hi++] : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : CONSOLE_SPOTS[ci++] || extraSpots[5 + hi++];
+    const kind = kindOf(system), fresh = !saved.has(`console:${system}:default`);
+    const pick = (next) => { let s; do s = next(); while (s && fresh && takenPos.some((p) => Math.hypot(p[0] - s[0], p[2] - s[2]) < 0.4)); return s; };
+    const spot = kind === 'handheld' ? pick(() => extraSpots[hi++]) : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + hi++]));
     if (kind === 'cabinet') ai++;
     if (!spot) continue;
     const con = createConsole(system, `console:${system}:default`);

@@ -9,7 +9,7 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -180,7 +180,7 @@ async function library() {
     const cues = new Set(files.filter((f) => ext(f) === 'cue').map((f) => f.slice(0, -4)));
     const games = files
       .filter((f) => !(ext(f) === 'bin' && [...cues].some((c) => f.startsWith(c))))
-      .map((f) => ({ name: path.basename(f).replace(/\.[^.]+$/, ''), file: d.name + '/' + f, ext: ext(f) }));
+      .map((f) => ({ name: path.basename(f).replace(/(\.nkit)?\.[^.]+$/i, ''), file: d.name + '/' + f, ext: ext(f) }));
     const labelsDir = path.join(config.customDir, 'Labels', d.name);
     let labels = [];
     try { labels = (await fsp.readdir(labelsDir)).filter((n) => IMAGE_EXT.has(ext(n))); } catch {}
@@ -372,7 +372,7 @@ function launchNative({ system, file }) {
   const dolphinBin = path.join(config.dolphinApp || '/Applications/Dolphin.app', 'Contents', 'MacOS', 'Dolphin');
   if ((system === 'wii' || system === 'gc') && fs.existsSync(dolphinBin)) {
     if (nativeProc) { try { nativeProc.kill(); } catch {} }
-    nativeProc = spawn(dolphinBin, ['-b', '-e', rom], { detached: true, stdio: 'ignore' });
+    nativeProc = spawn(dolphinBin, ['-b', '-C', 'Dolphin.Interface.SkipNKitWarning=True', '-e', rom], { detached: true, stdio: 'ignore' });
     nativeProc.on('exit', () => { nativeProc = null; });
     nativeProc.unref();
     return { ok: true, core: 'Dolphin' };

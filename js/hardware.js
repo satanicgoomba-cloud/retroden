@@ -278,6 +278,12 @@ export function makePackageMedia(system, labelMaterial) {
   }
   else { labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.06), labelMaterial); labelMesh.position.fromArray(entry.labelPosition || [0, 0.05, 0.01]); g.add(labelMesh); }
   labelMesh.name = 'label';
+  { // label shape (width / height), so its art isn't squeezed; the thinnest side is its depth
+    const ls = new THREE.Box3().setFromObject(labelMesh).getSize(new THREE.Vector3());
+    const flat = ls.y <= Math.min(ls.x, ls.z); // lying flat (top label) vs standing (front label)
+    const aspect = flat ? ls.x / ls.z : Math.max(ls.x, ls.z) / ls.y;
+    if (entry.labelAspect || isFinite(aspect)) g.userData.labelAspect = entry.labelAspect || aspect;
+  }
   const bb = new THREE.Box3().setFromObject(g), s = bb.getSize(new THREE.Vector3());
   g.userData.dims = entry.dims || [s.x, s.y, s.z];
   g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
