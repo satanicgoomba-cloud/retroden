@@ -186,10 +186,11 @@ export function makeHardware(system, label) {
   const front = spec.kind === 'cabinet' ? 0.92 : h * 0.4;
   const power = part('power', spec.kind === 'handheld' ? [w * 0.4, h * 0.9, d / 2 + 0.002] : spec.kind === 'cabinet' ? [w / 2 - 0.08, 0.5, d / 2 + 0.005] : [w * 0.3, front, d / 2 + 0.004], [0.022, 0.012, 0.008], 0xd03030);
   const reset = spec.kind === 'handheld' ? null : part('reset', spec.kind === 'cabinet' ? [w / 2 - 0.14, 0.5, d / 2 + 0.005] : [w * 0.42, front, d / 2 + 0.004], [0.018, 0.012, 0.008], 0x707070);
-  const ledNode = inst?.find('led');
-  const led = ledNode || box(0.006, 0.006, 0.004, mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 }), 0, 0, 0, g);
+  let ledNode = inst?.find('led');
+  if (ledNode && !ledNode.isMesh) { g.updateMatrixWorld(true); ledNode = { pos: g.worldToLocal(ledNode.getWorldPosition(new THREE.Vector3())) }; } // an empty: put a small LED there
+  const led = ledNode?.isMesh ? ledNode : box(0.005, 0.003, 0.005, mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 }), 0, 0, 0, g);
   led.name = 'led';
-  if (!ledNode) led.position.fromArray(entry?.anchors?.led || (spec.kind === 'handheld' ? [-w * 0.4, h * 0.85, d / 2 + 0.002] : [w * 0.3, front + 0.014, d / 2 + 0.003]));
+  if (!ledNode?.isMesh) { if (ledNode?.pos && !entry?.anchors?.led) led.position.copy(ledNode.pos); else led.position.fromArray(entry?.anchors?.led || (spec.kind === 'handheld' ? [-w * 0.4, h * 0.85, d / 2 + 0.002] : [w * 0.3, front + 0.014, d / 2 + 0.003])); }
   if (led.material && !led.material.emissive) led.material = mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 });
   else if (led.material) { led.material = led.material.clone(); if (!led.material.emissive.getHex()) led.material.emissive.setHex(0xff2010); }
 
@@ -213,12 +214,12 @@ export function makeController(system, type, color) {
   const g = new THREE.Group();
   const inst = entry?._url ? instance(entry) : null;
   let cordAt = [0, 0.012, -0.03];
-  if (inst) { g.add(inst.root); const n = inst.find('cord'); if (n) cordAt = g.worldToLocal(n.getWorldPosition(new THREE.Vector3())).toArray(); if (entry.anchors?.cord) cordAt = entry.anchors.cord; }
+  if (inst) { g.add(inst.root); g.updateMatrixWorld(true); const n = inst.find('cord'); if (n) cordAt = g.worldToLocal(n.getWorldPosition(new THREE.Vector3())).toArray(); if (entry.anchors?.cord) cordAt = entry.anchors.cord; }
   else if (type === 'remote') { box(0.036, 0.03, 0.15, mat(0xf2f2f0, { roughness: 0.3 }), 0, 0.015, 0, g); box(0.012, 0.004, 0.012, mat(0x40a0ff), 0, 0.032, -0.04, g); }
   else if (type === 'stick') { box(0.08, 0.03, 0.08, mat(0x161616), 0, 0.015, 0, g); box(0.012, 0.06, 0.012, mat(0x222222), 0, 0.06, 0, g); box(0.014, 0.008, 0.014, mat(0xc02020), -0.025, 0.033, -0.025, g); cordAt = [0, 0.015, -0.04]; }
   else { box(0.13, 0.025, 0.06, mat(color ?? 0x333333, { roughness: 0.4 }), 0, 0.0125, 0, g); box(0.024, 0.006, 0.024, mat(0x111111), -0.04, 0.027, 0, g); box(0.012, 0.006, 0.012, mat(0xb02030), 0.035, 0.027, 0.005, g); box(0.012, 0.006, 0.012, mat(0x2040b0), 0.05, 0.027, -0.008, g); }
   g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-  return { group: g, cordAt: new THREE.Vector3().fromArray(cordAt), wireless: entry?.wireless ?? type === 'remote' };
+  return { group: g, cordAt: new THREE.Vector3().fromArray(cordAt), wireless: entry?.wireless ?? type === 'remote', cordColor: entry?.cordColor, cordRadius: entry?.cordRadius };
 }
 
 // ---------------------------------------------------------------- TV override
@@ -287,7 +288,7 @@ export function makePlug(color = 0xe8c020) {
 }
 // A sagging cord between two world points. Rebuilt only when an end moves.
 export class Cord {
-  constructor(scene, radius = 0.004) { this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), cableMat); this.mesh.castShadow = true; this.r = radius; this.key = ''; scene.add(this.mesh); }
+  constructor(scene, radius = 0.004, color) { this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), color != null ? mat(typeof color === 'string' ? parseInt(color.replace('#', '0x')) : color, { roughness: 0.6 }) : cableMat); this.mesh.castShadow = true; this.r = radius; this.key = ''; scene.add(this.mesh); }
   update(a, b, floorY = null) {
     const k = a.x.toFixed(3) + a.y.toFixed(3) + a.z.toFixed(3) + b.x.toFixed(3) + b.y.toFixed(3) + b.z.toFixed(3);
     if (k === this.key) return; this.key = k;

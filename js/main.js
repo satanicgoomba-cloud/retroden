@@ -18,7 +18,7 @@ const helper = {
   async post(p, b) { const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json(); },
   file(root, path) { return `${this.base}/file?root=${root}&path=${encodeURIComponent(path)}`; },
 };
-const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1, tvFilter: 'auto', tvAudio: 'spatial', tvRadius: 7, vinylAudio: 'proximity', vinylRadius: 6, autoCacheRoms: true }, JSON.parse(localStorage.getItem('retroden.settings') || '{}'));
+const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1, tvFilter: 'auto', tvAudio: 'spatial', tvRadius: 7, dustyCarts: true, vinylAudio: 'proximity', vinylRadius: 6, autoCacheRoms: true }, JSON.parse(localStorage.getItem('retroden.settings') || '{}'));
 const saveSettings = () => localStorage.setItem('retroden.settings', JSON.stringify(settings));
 
 // ============================================================ toasts / hint
@@ -418,7 +418,8 @@ function updateSelfScreen(con, now) {
   u.time.value = now / 1000;
   let mode = 0, tex = null, aspect = 4 / 3;
   if (con.on) {
-    if (con.native) { tex = con.native.texture; mode = 2; aspect = con.native.video.videoWidth / con.native.video.videoHeight || 4 / 3; }
+    if (con.glitch) { tex = con.glitch; mode = 2; aspect = 8 / 7; }
+    else if (con.native) { tex = con.native.texture; mode = 2; aspect = con.native.video.videoWidth / con.native.video.videoHeight || 4 / 3; }
     else if (con.emu?.texture) { tex = con.emu.texture; mode = 2; aspect = con.emu.updateAspect(); }
     else mode = 1;
   }
@@ -443,7 +444,8 @@ function updateTV(tv, now, camPos) {
   else if (now < tv.staticUntil) mode = 1;
   else if (isAV(tv.source)) {
     const c = onConsole(tv);
-    if (c && c.native) { tex = c.native.texture; mode = 2; aspect = c.native.video.videoWidth / c.native.video.videoHeight || 4 / 3; }
+    if (c && c.glitch) { tex = c.glitch; mode = 2; aspect = 8 / 7; }
+    else if (c && c.native) { tex = c.native.texture; mode = 2; aspect = c.native.video.videoWidth / c.native.video.videoHeight || 4 / 3; }
     else if (c && c.emu && c.emu.texture) { tex = c.emu.texture; mode = 2; aspect = c.emu.updateAspect(); }
     else if (c) mode = 1;
     else mode = activeConsole(tv) ? 3 : tv.m.crt && tv.model !== 'silver03' ? 1 : 3;
@@ -491,7 +493,7 @@ function createConsole(system, key) {
     m.padPorts.forEach((_, i) => {
       const ctl = HW.makeController(system, m.padType, HW.HARDWARE[system]?.color);
       const pad = registerItem({ kind: 'pad', key: `${c.key}:pad${i + 1}`, console: c, index: i, group: ctl.group, cordAt: ctl.cordAt, placed: false });
-      if (!ctl.wireless) pad.cord = new HW.Cord(scene, 0.0025);
+      if (!ctl.wireless) pad.cord = new HW.Cord(scene, ctl.cordRadius || 0.0025, ctl.cordColor);
       c.pads.push(pad);
     });
   }
@@ -539,6 +541,14 @@ async function powerConsole(con, on) {
       else toast(`${con.m.name} isn't plugged into a TV. Grab the AV plug behind it and click a TV.`, false, 6000);
     }
     const g = con.cart.game, sys = SYSTEMS[con.cart.system];
+    // Old cartridges: 1 in 5 won't boot the first time until you blow in them
+    const cart = con.cart;
+    if (settings.dustyCarts && ['cart', 'smallcart'].includes(sys.media) && !cart.checked) { cart.checked = true; if (Math.random() < 0.2) cart.dusty = true; }
+    if (cart.dusty) {
+      con.glitch = glitchTexture();
+      toast('The game won’t start! Take the cartridge out and blow in it (hold it, press E).', false, 7000);
+      markDirty(); return;
+    }
     if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.ok) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
@@ -556,6 +566,7 @@ async function powerConsole(con, on) {
       });
     }
   } else {
+    con.glitch = null;
     if (sit && sit.console === con) exitSit();
     const e = con.emu; con.emu = null;
     if (e) e.flush().then(() => e.destroy()); // write in-game saves first
@@ -563,6 +574,56 @@ async function powerConsole(con, on) {
   }
   markDirty();
 }
+function glitchTexture() { // garbled tiles + the classic complaint
+  const c = document.createElement('canvas'); c.width = 256; c.height = 224;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 224);
+  const pal = ['#f0f', '#0ff', '#ff0', '#f40', '#08f', '#fff', '#4f4', '#800', '#048'];
+  for (let y = 0; y < 120; y += 8) for (let x = 0; x < 256; x += 8) if (Math.random() < 0.55) {
+    g.fillStyle = pal[(Math.random() * pal.length) | 0];
+    for (let i = 0; i < 6; i++) g.fillRect(x + ((Math.random() * 8) | 0), y + ((Math.random() * 8) | 0), 1 + ((Math.random() * 4) | 0), 1);
+  }
+  for (let i = 0; i < 8; i++) { g.fillStyle = pal[(Math.random() * pal.length) | 0]; g.fillRect(0, (Math.random() * 120) | 0, 256, 1); }
+  g.fillStyle = '#fff'; g.font = 'bold 15px "Courier New", monospace'; g.textAlign = 'center';
+  g.fillText('You must blow in', 128, 160); g.fillText('the cartridge!', 128, 180);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter;
+  return t;
+}
+// Blow into the mic (or hold B) while holding a cartridge to clean it.
+let blowing = null;
+async function blowCart(cart) {
+  if (blowing) return;
+  blowing = { cart, amt: 0, t: 0, mic: null };
+  showBlow('Blow into your microphone…', 0);
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    ensureAudio();
+    const src = audioCtx.createMediaStreamSource(stream), an = audioCtx.createAnalyser(); an.fftSize = 1024; src.connect(an);
+    if (blowing) blowing.mic = { stream, src, an, buf: new Float32Array(1024) }; else stream.getTracks().forEach((t) => t.stop());
+  } catch { if (blowing) { blowing.keyOnly = true; showBlow('No microphone. Hold B to blow…', 0); } }
+}
+function stopBlow() {
+  if (!blowing) return;
+  if (blowing.mic) { blowing.mic.src.disconnect(); blowing.mic.stream.getTracks().forEach((t) => t.stop()); }
+  blowing = null; $('#blow').hidden = true;
+}
+function showBlow(text, amt) { const el = $('#blow'); el.hidden = false; el.innerHTML = `<div>${esc(text)}</div><div class="bar"><i style="width:${Math.round(amt * 100)}%"></i></div>`; }
+function updateBlow(dt) {
+  if (!blowing) return;
+  const b = blowing;
+  if (held !== b.cart) return stopBlow();
+  b.t += dt;
+  let level = keys.KeyB ? 1 : 0;
+  if (b.mic) { b.mic.an.getFloatTimeDomainData(b.mic.buf); let sum = 0; for (const v of b.mic.buf) sum += v * v; level = Math.max(level, Math.sqrt(sum / b.mic.buf.length) / 0.12); }
+  if (level >= 1) b.amt += dt / 0.7;
+  b.cart.group.position.x = 0.08 + (level >= 1 ? (Math.random() - 0.5) * 0.006 : 0); // shake while you blow
+  showBlow(level >= 1 ? 'Pfffff…' : b.mic ? 'Blow into your microphone… (or hold B)' : 'Hold B to blow…', Math.min(1, b.amt));
+  if (b.amt >= 1) {
+    b.cart.dusty = false; b.cart.checked = true; stopBlow();
+    toast('Pfff! All clean. Put it back in and power on.', false, 4000);
+  } else if (b.t > 15) { stopBlow(); toast('Didn’t hear anything. Press E to try again.'); }
+}
+
 function resetConsole(con) {
   if (!con.on) return toast('It’s off.');
   if (con.emu) con.emu.reset(); else toast('Reset the game from the emulator window.');
@@ -897,6 +958,7 @@ function actionsFor(t) {
       if (playingWith()) A.play = true;
     }
     if (held.kind === 'plug') { A.title = `AV cable · ${held.console.m.name}`; A.q = ['Drop the plug', () => returnOrDrop(held)]; return A; }
+    if (held.kind === 'cart' && ['cart', 'smallcart'].includes(SYSTEMS[held.system].media)) A.e = [blowing ? 'Blowing…' : 'Blow into the cartridge', blowing ? null : () => blowCart(held)];
     if (held.kind === 'sleeve' && held.hasRecord) A.e = ['Slide record out', () => takeRecordOut(held)];
     A.q = [held.kind === 'cart' && held.home ? 'Put back on shelf' : 'Drop', () => returnOrDrop(held)];
     return A;
@@ -1048,7 +1110,7 @@ addEventListener('keydown', (e) => {
   keys[e.code] = true;
   if (!controls.isLocked) return;
   const A = actionsFor(target);
-  if (e.code === 'KeyE' && A.e?.[1]) A.e[1]();
+  if (e.code === 'KeyE' && A.e?.[1] && !e.repeat) A.e[1]();
   if (e.code === 'KeyG' && A.g?.[1]) A.g[1]();
   if (e.code === 'KeyQ' && A.q?.[1]) A.q[1]();
   if (e.code === 'KeyR' && held) heldRot += Math.PI / 4;
@@ -1464,6 +1526,7 @@ function renderSettings() {
     <h3>Model packages</h3><div id="pkgs"></div>
     <h3>Screens &amp; sound</h3><div id="quick2"></div>
     <h3>Emulation</h3>
+    <label><span><input type="checkbox" id="s-dusty" ${settings.dustyCarts ? 'checked' : ''}> Dusty cartridges: 1 in 5 cartridges won't boot the first time until you take them out and blow in them (microphone, or hold B)</span></label>
     <label><span><input type="checkbox" id="s-autocache" ${settings.autoCacheRoms ? 'checked' : ''}> Keep games under 128 MB in browser storage after the first play, so they load instantly next time</span></label>
     <label>Run games with<select id="s-mode"><option value="browser">RetroArch cores in the browser (every TV live at once)</option><option value="native">Native RetroArch app (window captured onto the TV)</option></select></label>
     <p>Native mode launches /Applications/RetroArch.app with your installed cores (Online Updater → Core Downloader). Only one native game runs at a time. Wii and GameCube always run natively: in Dolphin.app if it's installed (real Wii Remotes over Bluetooth), otherwise RetroArch's Dolphin core. ${helper.ok ? `Dolphin.app: ${helper.status.dolphin ? 'found' : 'not installed'} · RetroArch Dolphin core: ${helper.status.dolphinCore ? 'installed' : 'not installed'}` : ''}</p>
@@ -1478,6 +1541,7 @@ function renderSettings() {
   $('#s-mode').value = settings.emuMode;
   $('#quick2').innerHTML = quickSettingsHTML(); bindQuickSettings($('#quick2'));
   renderPackages();
+  $('#s-dusty').onchange = (e) => { settings.dustyCarts = e.target.checked; saveSettings(); };
   $('#s-autocache').onchange = (e) => { settings.autoCacheRoms = e.target.checked; saveSettings(); };
   $('#s-mode').onchange = (e) => { settings.emuMode = e.target.value; saveSettings(); updateChips(); };
   $('#s-spid').onchange = (e) => SP.setClientId(e.target.value);
@@ -1604,6 +1668,7 @@ function frame() {
   }
   for (const tv of tvs) updateTV(tv, now, camera.position);
   updateHardware(now);
+  updateBlow(dt);
   updateTurntable(dt);
   renderHint();
   // lazy cartridge labels near the player
@@ -1660,5 +1725,5 @@ function frame() {
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
   frame();
-  if (location.hash === '#debug') window.RD = { HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
 })();

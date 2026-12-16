@@ -56,7 +56,7 @@ Models must be **.glb**, which keeps textures and meshes in one file. A `.gltf` 
 
   // Controllers, by system id
   "controllers": {
-    "nes": { "model": "models/nes_pad.glb", "wireless": false }
+    "nes": { "model": "models/nes_pad.glb", "wireless": false, "cordColor": "#9a9a9a", "cordRadius": 0.0025 }
   },
 
   // TVs, by TV id
