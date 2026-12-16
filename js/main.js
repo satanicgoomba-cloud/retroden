@@ -378,7 +378,7 @@ function homePads(con, force) { // controllers rest in front of their console
     const lp = new THREE.Vector3(side * (w / 2 + 0.03 + pad.width * (row + 0.5) + row * 0.03), 0.3, d * 0.1);
     const wp = con.group.localToWorld(lp);
     const top = groundAt(wp), conY = con.group.getWorldPosition(_v1).y;
-    if (Math.abs(top - conY) > 0.05) { lp.set(side * 0.1, 0.3, d / 2 + 0.1); con.group.localToWorld(wp.copy(lp)); }
+    if (Math.abs(top - conY) > 0.05) { lp.set(side * (0.03 + pad.width * (row + 0.5) + row * 0.03), 0.3, d / 2 + 0.1); con.group.localToWorld(wp.copy(lp)); }
     wp.y = groundAt(wp);
     pad.group.position.copy(wp); pad.group.rotation.set(0, con.group.rotation.y + side * 0.2, 0);
     pad.placed = true;
@@ -397,13 +397,19 @@ const padDown = new Map(); // code -> [emu, index]
 function padKey(con, code) { return con.system === 'n64' && code in STICK_KEYS ? [STICK_KEYS[code], 0x7fff] : code in PAD_KEYS ? [PAD_KEYS[code], 1] : null; }
 function releasePadKeys() { for (const [, [emu, idx]] of padDown) emu.input(idx, 0); padDown.clear(); }
 let ctlEmu = null;
-const _a = new THREE.Vector3(), _b = new THREE.Vector3();
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _lidQ = new THREE.Quaternion();
 function updateHardware(now) {
   const pw = playingWith();
   const want = pw?.emu || null;
   if (want !== ctlEmu) { if (ctlEmu && !(sit && sit.console?.emu === ctlEmu)) ctlEmu.setGamepad(false); releasePadKeys(); ctlEmu = want; if (want) { want.setGamepad(true); want.resumeAudio(); } }
   for (const con of items) {
     if (con.kind !== 'console') continue;
+    const lid = con.m.lid;
+    if (lid && lid.t !== lid.target) {
+      lid.t = lid.target > lid.t ? Math.min(lid.target, lid.t + 0.06) : Math.max(lid.target, lid.t - 0.05);
+      const e = lid.t * lid.t * (3 - 2 * lid.t);
+      lid.node.quaternion.copy(lid.rest).multiply(_lidQ.setFromAxisAngle(lid.axis, lid.angle * e));
+    }
     if (con.m.screen) updateSelfScreen(con, now);
     if (con.cable) {
       con.m.avOut.getWorldPosition(_a);
@@ -502,15 +508,23 @@ function createConsole(system, key) {
   return c;
 }
 
-function insertCart(con, cart) {
+function insertCart(con, cart, animate = false) {
   if (con.cart) ejectCart(con, false);
   con.cart = cart; cart.inConsole = con;
   const sys = SYSTEMS[cart.system];
-  if (con.m.slotType === 'disc') {
+  if (con.m.slotType === 'disc' || con.m.slotType === 'lid') {
     cart.group.visible = false;
-    cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
-    con.m.slot.add(cart.discMesh);
     scene.add(cart.group);
+    const disc = cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
+    if (con.m.lid && animate) { // lift the lid, drop the disc in, close it
+      con.m.lid.target = 1;
+      setTimeout(() => { if (cart.discMesh === disc) con.m.slot.add(disc); con.m.lid.target = 0; }, 450);
+    } else con.m.slot.add(disc);
+  } else if (con.m.slotType === 'case') { // the case lies flat on top of the console, cover up, top edge toward the back
+    con.m.slot.add(cart.group);
+    cart.group.rotation.set(-Math.PI / 2, 0, 0);
+    cart.group.position.set(0, cart.dims[2] / 2, cart.dims[1] / 2);
+    cart.group.visible = true;
   } else {
     con.m.slot.add(cart.group);
     cart.group.position.set(0, -cart.dims[1] * (con.m.slotType === 'front' ? 0.25 : 0.45), 0);
@@ -524,7 +538,7 @@ function ejectCart(con, toHand = true) {
   const cart = con.cart; if (!cart) return null;
   if (con.on) powerConsole(con, false);
   con.cart = null; cart.inConsole = null;
-  if (cart.discMesh) { cart.discMesh.removeFromParent(); cart.discMesh = null; }
+  if (cart.discMesh) { cart.discMesh.removeFromParent(); cart.discMesh = null; if (con.m.lid) { con.m.lid.target = 1; setTimeout(() => { if (!con.cart) con.m.lid.target = 0; }, 600); } }
   cart.group.visible = true;
   scene.add(cart.group);
   if (toHand) hold(cart); else returnHome(cart);
@@ -946,7 +960,10 @@ function actionsFor(t) {
   if (held) {
     if (held.kind === 'cart' && it && (it.kind === 'console' || (it.kind === 'cart' && it.inConsole))) {
       const con = it.kind === 'console' ? it : it.inConsole;
-      if (consoleAccepts(con.system, held.system)) A.click = [`Insert into ${con.m.name}`, () => { const c = held; held = null; insertCart(con, c); }];
+      // a console with a "case" slot loads the game as soon as the case is set on top of it
+      if (consoleAccepts(con.system, held.system)) A.click = con.m.slotType === 'case'
+        ? [`Set on ${con.m.name} to play`, () => { const c = held; held = null; if (con.on) powerConsole(con, false); insertCart(con, c); powerConsole(con, true); }]
+        : [`Insert into ${con.m.name}`, () => { const c = held; held = null; insertCart(con, c, true); }];
       else A.click = [`Doesn’t fit this console (${SYSTEMS[con.system].label})`, null];
     } else if (held.kind === 'record' && it && (it === turntable || it.onTurntable)) {
       A.click = turntable.record ? ['Turntable already has a record', null] : ['Put record on turntable', () => putOnTurntable(held)];
@@ -980,7 +997,7 @@ function actionsFor(t) {
   }
   if (!it) return A;
   if (it.kind === 'cart') {
-    if (it.inConsole) { A.click = ['Eject ' + it.game.name, () => ejectCart(it.inConsole)]; A.e = [it.inConsole.on ? 'Power off' : 'Power on', () => powerConsole(it.inConsole, !it.inConsole.on)]; }
+    if (it.inConsole) { A.click = [(it.inConsole.m.slotType === 'case' ? 'Pick up ' : 'Eject ') + it.game.name, () => ejectCart(it.inConsole)]; A.e = [it.inConsole.on ? 'Power off' : 'Power on', () => powerConsole(it.inConsole, !it.inConsole.on)]; }
     else A.click = ['Pick up ' + it.game.name, () => { if (!it.labelState) loadLabel(it); hold(it); }];
   } else if (it.kind === 'console') {
     const kind = it.m.kind;
@@ -1244,7 +1261,7 @@ async function buildWorld() {
     if (kind === 'cabinet') ai++;
     if (!spot) continue;
     const con = createConsole(system, `console:${system}:default`);
-    at(con.group, spot[0], spot[1], spot[2], spot[3]);
+    at(con.group, spot[0], groundAt(_v1.set(spot[0], spot[1], spot[2])), spot[2], spot[3]); // sit on whatever is really there
     con.group.updateMatrixWorld(true);
     if (con.plugItem) { dropPlug(con); homePads(con, true); }
   }
@@ -1280,7 +1297,8 @@ async function buildWorld() {
     const o = saved.get(con.key);
     if (o && o.plug) { const tv = tvs.find((x) => x.key === o.plug.tv); if (tv && tv.inputs[o.plug.input] === null) plugIn(con, tv, o.plug.input); else autoPlug(con); }
     else if (!o || o.plug === undefined) autoPlug(con);
-    if (o) { homePads(con); if (!con.plug && !saved.has(con.plugItem.key)) dropPlug(con); }
+    // a controller the saved room doesn't know (e.g. a package added ports): lay them all out again so they don't overlap
+    if (o) { homePads(con, con.pads.some((p) => !saved.has(p.key))); if (!con.plug && !saved.has(con.plugItem.key)) dropPlug(con); }
   }
   for (const tv of tvs) {
     let src = tv._savedSource;

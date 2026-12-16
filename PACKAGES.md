@@ -48,6 +48,8 @@ Models must be **.glb**, which keeps textures and meshes in one file. A `.gltf` 
       "offset": [0, 0, 0],        // metres
       "size": [0.26, 0.09, 0.21], // used to place controllers, the AV plug and carts around it
       "pads": 2,                  // how many controllers sit with it (0 for none)
+      "slot": "case",             // optional: how games go in (see "Slot modes" below)
+      "lid": { "axis": [1, 0, 0], "angle": -75 },  // only with "slot": "lid"
       "anchors": {                // optional: use these instead of named nodes in the model
         "slot": [0, 0.05, 0.12]
       }
@@ -97,10 +99,23 @@ Name objects in Blender so RetroDen knows where things go. An empty works, and s
 | `pad_port_1` … `pad_port_4` | consoles | Where each controller cord plugs in |
 | `screen` | handhelds, cabinets, TVs | A mesh whose UVs cover 0–1. The game or video is drawn on it, so a simple plane is best |
 | `av_in_1` … | TVs | AV input jacks, where plugs go in |
+| `lid` | consoles with `"slot": "lid"` | The hinged lid. Put its origin on the hinge; it opens by rotating `lid.angle` degrees about `lid.axis` |
 | `cord` | controllers | Where the cord leaves the controller |
 | `label` | media | A mesh with 0–1 UVs that gets the box art or label. Make it just the picture window (a flat quad in front of the sticker works best). UVs are used as Blender shows them; set `"labelFlip": false` in `media` if your art comes out upside down |
 
 Coordinates in `anchors` override the named nodes.
+
+## Slot modes
+
+Set `"slot"` in a `hardware` entry to choose how games go in:
+
+| Mode | What happens |
+|---|---|
+| `top` | A cartridge stands in the `slot` (the default for cartridge consoles) |
+| `front` | A cartridge or card slides into the front |
+| `disc` | A disc appears lying at the `slot` |
+| `lid` | The `lid` node swings open, the disc drops into the `slot`, and the lid closes. Taking the disc out opens it again |
+| `case` | For consoles that don't open: the game case is laid flat on top, at the `slot`, and the game starts as soon as it's set down. Pick the case up to stop it |
 
 ## Ids
 
@@ -108,7 +123,7 @@ Coordinates in `anchors` override the named nodes.
 
 | Kind | Ids |
 |---|---|
-| Consoles (plug into TVs) | nes, snes, n64, genesis, sms, s32x, segacd, saturn, psx, ps2, gc, wii, 3do, pce, atari2600, atari7800, coleco, jaguar |
+| Consoles (plug into TVs) | nes, snes, n64, genesis, sms, sg1000, s32x, segacd, saturn, dreamcast, psx, ps2, gc, wii, 3do, pce, atari2600, atari7800, coleco, jaguar |
 | Handhelds (own screen, pick up to play) | gb, gbc, gba, nds, gg, lynx, ngp, ws, vb, psp |
 | Arcade cabinet (own screen) | arcade |
 

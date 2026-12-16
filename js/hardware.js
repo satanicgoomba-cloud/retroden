@@ -18,6 +18,7 @@ export const HARDWARE = {
   sg1000:    { kind: 'console', size: [0.28, 0.07, 0.15], color: 0xe8e4dc, accent: 0xb02020, slot: 'top', pad: 'pad', pads: 2 },
   s32x:      { kind: 'console', size: [0.28, 0.1, 0.21], color: 0x141416, accent: 0xd0a020, slot: 'top', pad: 'pad', pads: 2 },
   segacd:    { kind: 'console', size: [0.28, 0.1, 0.22], color: 0x151517, accent: 0x2060c0, slot: 'disc', pad: 'pad', pads: 2 },
+  dreamcast: { kind: 'console', size: [0.19, 0.076, 0.196], color: 0xe8e8e6, accent: 0xe05020, slot: 'lid', pads: 4 },
   saturn:    { kind: 'console', size: [0.27, 0.075, 0.22], color: 0x3a3a40, accent: 0x6080c0, slot: 'disc', pad: 'pad', pads: 2 },
   psx:       { kind: 'console', size: [0.27, 0.06, 0.19], color: 0xbdbdc2, accent: 0x3050a0, slot: 'disc', pad: 'pad', pads: 2 },
   ps2:       { kind: 'console', size: [0.3, 0.075, 0.18], color: 0x141416, accent: 0x2040a0, slot: 'disc', pad: 'pad', pads: 2 },
@@ -171,7 +172,8 @@ export function makeHardware(system, label) {
   // named parts: slot, power, reset, led, av_out, pad_port_1..4
   const slotDefault = spec.kind === 'cabinet' ? [0, 0.6, d / 2 + 0.01]
     : spec.slot === 'front' ? [0, h * 0.55, d / 2 + 0.03]
-    : spec.slot === 'disc' ? [-w * 0.15, h + 0.002, 0]
+    : spec.slot === 'disc' || spec.slot === 'lid' ? [-w * 0.15, h + 0.002, 0]
+    : spec.slot === 'case' ? [0, h + 0.001, 0]
     : spec.kind === 'handheld' ? [0, h + 0.002, -d * 0.1] : [0, h * 0.55, -d * 0.2];
   const slot = anchor(g, 'slot', inst, entry, slotDefault);
   if (spec.slot === 'front' && !entry?.anchors?.slot) slot.rotation.x = -Math.PI / 2;
@@ -200,11 +202,15 @@ export function makeHardware(system, label) {
   const padPorts = [];
   for (let i = 0; i < pads; i++) padPorts.push(anchor(g, 'pad_port_' + (i + 1), inst, entry, [-w * 0.3 + i * 0.05, h * 0.3, d / 2]));
 
+  // a hinged lid (package node "lid", origin on the hinge); opened by rotating about lid.axis by lid.angle degrees
+  const lidNode = spec.slot === 'lid' ? inst?.find('lid') : null;
+  const lid = lidNode ? { node: lidNode, rest: lidNode.quaternion.clone(), axis: new THREE.Vector3().fromArray(spec.lid?.axis || [1, 0, 0]).normalize(), angle: THREE.MathUtils.degToRad(spec.lid?.angle ?? -75), t: 0, target: 0 } : null;
+
   g.traverse((o) => { if (o.isMesh && o !== screen) o.castShadow = o.receiveShadow = true; });
   const name = nameFor('consoles', system, label);
   return {
     group: g, slot, power, reset, led, avOut, padPorts, screen, sw, sh, crt: spec.kind === 'cabinet',
-    kind: spec.kind, slotType: spec.slot === 'disc' ? 'disc' : spec.slot === 'front' ? 'front' : 'top',
+    kind: spec.kind, slotType: ['disc', 'front', 'case', 'lid'].includes(spec.slot) ? spec.slot : 'top', lid,
     padType: spec.pad || 'pad', name, size: [w, h, d], custom: !!inst,
   };
 }
