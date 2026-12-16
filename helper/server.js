@@ -7,9 +7,9 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 
-const VERSION = '1.2.3';
+const VERSION = '1.3.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -78,7 +78,11 @@ const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, nu
   const drive = detectDriveRoot();
   if (!drive || config.driveRoot) return;
   const fallback = path.join(HOME, 'RetroDen Library');
-  if (![config.gamesDir, config.tvDir, config.customDir].every((d) => d && d.startsWith(fallback))) return;
+  if (![config.gamesDir, config.tvDir, config.customDir].every((d) => d && d.startsWith(fallback))) { // dirs moved elsewhere: just remember Drive so the 60 s check doesn't restart us forever
+    config.driveRoot = drive;
+    try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {}
+    return;
+  }
   const d = defaultConfig();
   Object.assign(config, { driveRoot: drive, gamesDir: d.gamesDir, tvDir: d.tvDir, showsDir: d.showsDir, customDir: d.customDir, packagesDir: d.packagesDir });
   try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {}
@@ -176,12 +180,19 @@ async function library() {
   for (const d of dirs) {
     const sysDir = path.join(config.gamesDir, d.name);
     const files = await walk(sysDir, (n) => !['txt', 'nfo', 'jpg', 'png', 'srm', 'sav', 'state', 'cfg', 'xml', 'dat', 'db'].includes(ext(n)));
-    // multi-disc / cue: hide .bin when a .cue references it
-    const cues = new Set(files.filter((f) => ext(f) === 'cue').map((f) => f.slice(0, -4)));
+    // multi-disc / cue: hide the .bin files a .cue's FILE lines reference (name-prefix match only if the cue can't be read)
+    const cueBins = new Set(), cues = [];
+    for (const c of files.filter((f) => ext(f) === 'cue')) {
+      try {
+        const refs = [...(await fsp.readFile(path.join(sysDir, c), 'utf8')).matchAll(/^\s*FILE\s+(?:"([^"]+)"|(\S+))/gim)].map((m) => m[1] || m[2]);
+        if (!refs.length) throw new Error('no FILE lines');
+        for (const r of refs) cueBins.add(path.posix.join(path.posix.dirname(c), r.replace(/\\/g, '/')).toLowerCase());
+      } catch { cues.push(c.slice(0, -4)); }
+    }
     // Dreamcast .gdi: its track01.bin / track02.raw files sit beside it under their own names
     const gdiDirs = new Set(files.filter((f) => ext(f) === 'gdi').map((f) => path.dirname(f)));
     const games = files
-      .filter((f) => !(ext(f) === 'bin' && [...cues].some((c) => f.startsWith(c))))
+      .filter((f) => !(ext(f) === 'bin' && (cueBins.has(f.toLowerCase()) || cues.some((c) => f.startsWith(c)))))
       .filter((f) => !(['bin', 'raw'].includes(ext(f)) && gdiDirs.has(path.dirname(f))))
       .map((f) => ({ name: path.basename(f).replace(/(\.nkit)?\.[^.]+$/i, ''), file: d.name + '/' + f, ext: ext(f) }));
     const labelsDir = path.join(config.customDir, 'Labels', d.name);
@@ -307,6 +318,7 @@ async function serveFile(req, res, u) {
   try { file = safeJoin(root, u.searchParams.get('path')); } catch { return send(res, 400, { error: 'bad path' }); }
   let st;
   try { st = await fsp.stat(file); } catch { return send(res, 404, { error: 'not found' }); }
+  if (!st.isFile()) return send(res, 404, { error: 'not found' });
   const e = ext(file);
 
   // Videos the browser can't play natively get remuxed/transcoded to fragmented MP4 on the fly.
@@ -315,18 +327,20 @@ async function serveFile(req, res, u) {
   const type = MIME[e] || 'application/octet-stream';
   const range = req.headers.range;
   if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (!m[1] && !m[2])) return send(res, 416, '', { 'Content-Range': `bytes */${st.size}` });
     let start = m[1] ? parseInt(m[1], 10) : 0;
     let end = m[2] ? parseInt(m[2], 10) : st.size - 1;
-    if (!m[1] && m[2]) { start = st.size - parseInt(m[2], 10); end = st.size - 1; }
+    if (!m[1] && m[2]) { start = Math.max(0, st.size - parseInt(m[2], 10)); end = st.size - 1; }
     end = Math.min(end, st.size - 1);
     if (start > end) return send(res, 416, '', { 'Content-Range': `bytes */${st.size}` });
     res.writeHead(206, { 'Content-Type': type, 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Accept-Ranges': 'bytes' });
-    fs.createReadStream(file, { start, end }).pipe(res);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file, { start, end }).on('error', () => res.destroy()).pipe(res);
   } else {
     res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'Accept-Ranges': 'bytes' });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   }
 }
 
@@ -392,16 +406,19 @@ function launchNative({ system, file }) {
 }
 
 // ---------- self update ----------
+let startHead = null; // the commit this process is running, read before the first pull
+try { startHead = execFileSync('git', ['-C', REPO_DIR, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
 function selfUpdate() {
   if (!config.autoUpdate || !fs.existsSync(path.join(REPO_DIR, '.git'))) return;
   execFile('git', ['-C', REPO_DIR, 'pull', '--ff-only', '--quiet'], (err, stdout) => {
     if (err) return;
-    execFile('git', ['-C', REPO_DIR, 'log', '-1', '--format=%H'], (e2, head) => {
-      if (global.__head && head.trim() !== global.__head) {
+    execFile('git', ['-C', REPO_DIR, 'rev-parse', 'HEAD'], (e2, head) => {
+      if (e2) return;
+      if (startHead && head.trim() !== startHead) {
         console.log('[retroden] update pulled, restarting');
         process.exit(0); // launchd KeepAlive restarts us on the new code
       }
-      global.__head = head.trim();
+      startHead = startHead || head.trim();
     });
   });
 }
@@ -409,12 +426,34 @@ selfUpdate();
 setInterval(selfUpdate, 30 * 60 * 1000);
 
 // ---------- server ----------
+// Only the RetroDen web app (and local dev servers) may talk to the helper; any other site gets 403.
+const originOk = (o) => o === 'https://satanicgoomba-cloud.github.io' || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(o);
+const hostOk = (h) => new RegExp(`^(127\\.0\\.0\\.1|localhost):${config.port}$`, 'i').test(h || ''); // blocks DNS rebinding
+const isDir = (p) => { // absolute, and an existing folder or one we could create
+  if (typeof p !== 'string' || !path.isAbsolute(p)) return false;
+  let q = path.resolve(p);
+  while (!fs.existsSync(q)) { const up = path.dirname(q); if (up === q) return false; q = up; }
+  try { return fs.statSync(q).isDirectory(); } catch { return false; }
+};
+const CONFIG_CHECK = {
+  gamesDir: isDir, tvDir: isDir, showsDir: isDir, customDir: isDir, coresDir: isDir,
+  retroarchApp: (p) => typeof p === 'string' && path.isAbsolute(p) && /\.app\/?$/i.test(p), dolphinApp: (p) => typeof p === 'string' && path.isAbsolute(p) && /\.app\/?$/i.test(p),
+  autoUpdate: (v) => typeof v === 'boolean',
+};
+
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, X-Transcoded');
+  if (!hostOk(req.headers.host)) return send(res, 403, { error: 'bad host' });
+  const origin = req.headers.origin;
+  if (origin) {
+    if (!originOk(origin)) return send(res, 403, { error: 'origin not allowed' });
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true'); // sendBeacon is a credentialed request
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, X-Transcoded');
+  } else if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 403, { error: 'origin required' }); // <video>/<img>/curl reads only
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const u = new URL(req.url, 'http://localhost');
   try {
@@ -424,7 +463,10 @@ const server = http.createServer(async (req, res) => {
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, config);
         const body = await readBody(req);
-        for (const k of ['gamesDir', 'tvDir', 'showsDir', 'customDir', 'retroarchApp', 'coresDir', 'dolphinApp', 'autoUpdate']) if (k in body) config[k] = body[k];
+        for (const k of Object.keys(body)) if (body[k] === '' || body[k] === null) delete body[k]; // a blank field means "leave it"
+        const bad = Object.keys(CONFIG_CHECK).filter((k) => k in body && !CONFIG_CHECK[k](body[k]));
+        if (bad.length) return send(res, 400, { error: 'invalid ' + bad.join(', ') });
+        for (const k of Object.keys(CONFIG_CHECK)) if (k in body) config[k] = body[k];
         saveConfig(); ensureLibraryFolders();
         return send(res, 200, config);
       }
@@ -433,17 +475,18 @@ const server = http.createServer(async (req, res) => {
       case '/api/custom': return send(res, 200, await custom());
       case '/api/shows': return send(res, 200, await shows());
       case '/api/packages': return send(res, 200, await packages());
-      case '/proxy': return proxy(req, res, u);
-      case '/api/launch': return send(res, 200, launchNative(await readBody(req)));
+      case '/proxy': return await proxy(req, res, u);
+      case '/api/launch': if (req.method !== 'POST') return send(res, 405, { error: 'POST only' }); return send(res, 200, launchNative(await readBody(req)));
       case '/api/stop-native': { // with a pid, only stop that game (another console may have started a newer one)
-        const b = req.method === 'POST' ? await readBody(req).catch(() => ({})) : {};
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+        const b = await readBody(req).catch(() => ({}));
         if (nativeProc && (!b.pid || b.pid === nativeProc.pid)) nativeProc.kill();
         return send(res, 200, { ok: true });
       }
       case '/api/state':
         if (req.method === 'POST') { await fsp.writeFile(ROOM_FILE, JSON.stringify(await readBody(req))); return send(res, 200, { ok: true }); }
         try { return send(res, 200, JSON.parse(await fsp.readFile(ROOM_FILE, 'utf8'))); } catch { return send(res, 200, {}); }
-      case '/file': return serveFile(req, res, u);
+      case '/file': return await serveFile(req, res, u);
       case '/': return send(res, 200, 'RetroDen helper ' + VERSION + ' is running. Open the RetroDen web app.');
       default: return send(res, 404, { error: 'not found' });
     }

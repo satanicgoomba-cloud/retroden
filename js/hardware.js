@@ -61,10 +61,12 @@ export async function applyPackages(sources) {
     deepMerge(PKG.names, j.names || {});
     for (const sec of ['systems', 'hardware', 'controllers', 'tvs', 'media']) {
       for (const [id, entry] of Object.entries(j[sec] || {})) {
-        const e = { ...(PKG[sec][id] || {}), ...entry };
+        if (!entry || typeof entry !== 'object') continue;
+        const prev = PKG[sec][id] || {}, e = { ...prev, ...entry };
+        for (const k of ['color', 'accent', 'cartColor']) if (k in entry) { const c = colorOf(entry[k]); if (c !== undefined) e[k] = c; else if (k in prev) e[k] = prev[k]; else delete e[k]; }
         if (entry.model) {
           try { e._url = await src.resolve(entry.model); await loadGLB(e._url); }
-          catch (err) { PKG.errors.push(`${src.id}: ${entry.model}: ${err.message || err}`); delete e._url; }
+          catch (err) { PKG.errors.push(`${src.id}: ${entry.model}: ${err.message || err}`); if (prev._url) e._url = prev._url; else delete e._url; } // keep the earlier package's model
         }
         PKG[sec][id] = e;
       }
@@ -107,6 +109,18 @@ export async function preloadDecor(style) {
   await Promise.all(style.decor.map((d) => loadGLB(d._url).catch((err) => { bad.push(d); PKG.errors.push(`rooms: ${d.model}: ${err.message || err}`); })));
   style.decor = style.decor.filter((d) => !bad.includes(d));
 }
+// 0x888888, '#888888', '0x888888', '888888' -> number; anything else -> undefined
+function colorOf(v) {
+  if (Number.isFinite(v)) return v;
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim(), m = /^(?:#|0x)?([0-9a-f]{6})$/i.exec(s);
+  if (m) return parseInt(m[1], 16);
+  const m3 = /^#([0-9a-f]{3})$/i.exec(s); if (m3) return parseInt(m3[1].replace(/./g, (c) => c + c), 16); // '#f00'
+  return THREE.Color.NAMES[s.toLowerCase()]; // CSS names like 'red' kept working before
+}
+// package transforms: [x, y, z] degrees, or one number = turn around Y
+const vec3 = (v) => (Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every(Number.isFinite) ? v.slice(0, 3) : null);
+const rotOf = (r) => (vec3(r) || (Number.isFinite(r) ? [0, r, 0] : null))?.map((d) => THREE.MathUtils.degToRad(d)) || null;
 function deepMerge(a, b) { for (const [k, v] of Object.entries(b)) { if (v && typeof v === 'object' && !Array.isArray(v)) { a[k] = a[k] || {}; deepMerge(a[k], v); } else a[k] = v; } return a; }
 async function loadGLB(url) {
   if (glbCache.has(url)) return glbCache.get(url);
@@ -121,9 +135,9 @@ function instance(entry) {
   const root = tpl.clone(true);
   root.traverse((o) => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; if (o.material) o.material = o.material.clone(); } });
   const holder = new THREE.Group();
-  if (entry.scale) Array.isArray(entry.scale) ? root.scale.fromArray(entry.scale) : root.scale.setScalar(entry.scale);
-  if (entry.rotation) root.rotation.set(...entry.rotation.map((d) => THREE.MathUtils.degToRad(d)));
-  if (entry.offset) root.position.fromArray(entry.offset);
+  if (vec3(entry.scale)) root.scale.fromArray(vec3(entry.scale)); else if (Number.isFinite(entry.scale) && entry.scale > 0) root.scale.setScalar(entry.scale);
+  if (rotOf(entry.rotation)) root.rotation.set(...rotOf(entry.rotation));
+  if (vec3(entry.offset)) root.position.fromArray(vec3(entry.offset));
   holder.add(root);
   holder.updateMatrixWorld(true);
   const find = (name) => { let hit = null; root.traverse((o) => { if (!hit && o.name && o.name.toLowerCase() === name.toLowerCase()) hit = o; }); return hit; };
@@ -201,7 +215,7 @@ export function makeHardware(system, label) {
       if (spec.screenPos) screen.position.fromArray(spec.screenPos);
       else if (spec.kind === 'cabinet') { screen.position.set(0, 1.32, d / 2 - 0.08); screen.rotation.x = -0.12; box(w * 0.9, 0.5, 0.02, mat(0x050505), 0, 1.32, d / 2 - 0.095, g).rotation.x = -0.12; }
       else screen.position.set(0, h * (spec.portrait ? 0.5 : 0.62), d / 2 + 0.0015);
-      if (spec.screenRot) screen.rotation.set(...spec.screenRot.map((x) => THREE.MathUtils.degToRad(x)));
+      if (rotOf(spec.screenRot)) screen.rotation.set(...rotOf(spec.screenRot));
       g.add(screen);
     }
   }
@@ -231,8 +245,9 @@ export function makeHardware(system, label) {
   const led = ledNode?.isMesh ? ledNode : box(0.005, 0.003, 0.005, mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 }), 0, 0, 0, g);
   led.name = 'led';
   if (!ledNode?.isMesh) { if (ledNode?.pos && !entry?.anchors?.led) led.position.copy(ledNode.pos); else led.position.fromArray(entry?.anchors?.led || (spec.kind === 'handheld' ? [-w * 0.4, h * 0.85, d / 2 + 0.002] : [w * 0.3, front + 0.014, d / 2 + 0.003])); }
-  if (led.material && !led.material.emissive) led.material = mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 });
-  else if (led.material) { led.material = led.material.clone(); if (!led.material.emissive.getHex()) led.material.emissive.setHex(0xff2010); }
+  const lm = Array.isArray(led.material) ? led.material[0] : led.material; // off until the console is powered on
+  if (!lm?.emissive) led.material = mat(0x220000, { emissive: 0xff2010, emissiveIntensity: 0 });
+  else { led.material = lm.clone(); if (!led.material.emissive.getHex()) led.material.emissive.setHex(0xff2010); led.material.emissiveIntensity = 0; }
 
   const avOut = spec.kind === 'console' ? anchor(g, 'av_out', inst, entry, [w * 0.25, h * 0.4, -d / 2]) : null;
   const pads = spec.kind === 'console' ? (spec.pads ?? 2) : 0;
@@ -281,7 +296,7 @@ export function makePackageTV(model, builtinName) {
     [sw, sh] = entry.screen?.size || [0.4, 0.3];
     screen = screenPlane(sw, sh, crt);
     screen.position.fromArray(entry.screen?.position || [0, 0.3, 0.2]);
-    if (entry.screen?.rotation) screen.rotation.set(...entry.screen.rotation.map((x) => THREE.MathUtils.degToRad(x)));
+    if (rotOf(entry.screen?.rotation)) screen.rotation.set(...rotOf(entry.screen.rotation));
     g.add(screen);
   }
   return { group: g, screen, sw, sh, crt, name: nameFor('tvs', model, builtinName), model, custom: true };

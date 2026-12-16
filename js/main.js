@@ -261,7 +261,7 @@ function ensureVideo(tv) {
   const v = document.createElement('video');
   v.crossOrigin = 'anonymous'; v.playsInline = true; v.preload = 'auto';
   v.addEventListener('ended', () => onVideoEnded(tv, false));
-  v.addEventListener('error', () => { if (v.getAttribute('src')) setTimeout(() => onVideoEnded(tv, true), 1200); });
+  v.addEventListener('error', () => { const it = tv.currentItem; if (v.getAttribute('src')) setTimeout(() => { if (tv.currentItem === it) onVideoEnded(tv, true); }, 1200); });
   tv.video = v;
   tv.videoTex = new THREE.VideoTexture(v); tv.videoTex.colorSpace = THREE.SRGBColorSpace;
   return v;
@@ -283,6 +283,10 @@ function setVideo(tv, item, startAt) {
   tv.currentItem = item; tv.nowPlaying = item.title;
   v.src = url;
   v.onloadedmetadata = () => {
+    if (seek > 1 && isFinite(v.duration) && seek >= v.duration - 1 && tv.source.startsWith('ch:') && item.duration !== v.duration) { // real length is shorter than the slot we guessed
+      item.duration = v.duration; if (v.duration <= 5) item.bad = true;
+      return tuneLive(tv);
+    }
     if (seek > 1 && isFinite(v.duration)) v.currentTime = Math.min(seek, Math.max(0, v.duration - 3));
     v.play().catch(() => {});
   };
@@ -315,9 +319,10 @@ async function playShow(tv, si, ep) {
   const sh = shows[si]; if (!sh) return;
   if (!sh.items.length && sh.kind === 'ia') {
     tv.waiting = true; showOSD(tv, '…', 'Loading ' + sh.name);
+    if (tv.video) tv.video.pause();
     sh.items = await resolveSources(sh.sources, { perSearch: 60 });
+    if (tv.source !== 'show:' + si || shows[si] !== sh) return;
     tv.waiting = false;
-    if (tv.source !== 'show:' + si) return;
   }
   if (!sh.items.length) return;
   if (ep == null) ep = Math.max(0, sh.items.findIndex((i) => i.url === progress['show:' + sh.name]));
@@ -329,6 +334,7 @@ async function playShow(tv, si, ep) {
 function nextEpisode(tv, dir, finished) {
   if (!tv.source.startsWith('show:')) return;
   const si = +tv.source.slice(5), sh = shows[si];
+  if (!sh?.items.length) return;
   if (finished && tv.currentItem) delete progress[tv.currentItem.url];
   let ep = (tv.epIdx ?? 0) + dir;
   if (ep < 0 || ep >= sh.items.length) ep = (ep + sh.items.length) % sh.items.length;
@@ -461,6 +467,7 @@ function updateHardware(now) {
       lid.node.quaternion.copy(lid.rest).multiply(_lidQ.setFromAxisAngle(lid.axis, lid.angle * e));
     }
     if (con.m.screen) updateSelfScreen(con, now);
+    else if (con.emu && !tvs.some((tv) => tv.inputs?.includes(con))) emuSelfVolume(con); // unplugged: heard from the console itself
     if (con.cable) {
       con.m.avOut.getWorldPosition(_a);
       con.plugItem.group.localToWorld(_b.set(0, 0, 0.02));
@@ -483,11 +490,12 @@ function updateSelfScreen(con, now) {
   }
   u.mode.value = mode; u.osd.value = 0;
   if (tex) { u.map.value = tex; u.texAspect.value.set(aspect, 1); }
-  if (con.emu) {
-    const d = con.group.getWorldPosition(_v1).distanceTo(camera.position);
-    const mine = held === con || (sit && sit.console === con);
-    con.emu.setVolume(mine || settings.tvAudio === 'room' ? 1 : sit ? 0.2 * falloff(d, settings.tvRadius) : falloff(d, settings.tvRadius));
-  }
+  if (con.emu) emuSelfVolume(con);
+}
+function emuSelfVolume(con) {
+  const d = con.group.getWorldPosition(_v1).distanceTo(camera.position);
+  const mine = held === con || (sit && sit.console === con);
+  con.emu.setVolume(mine || settings.tvAudio === 'room' ? 1 : sit ? 0.2 * falloff(d, settings.tvRadius) : falloff(d, settings.tvRadius));
 }
 
 const _camInv = new THREE.Quaternion(), _rel = new THREE.Vector3();
@@ -566,6 +574,7 @@ function insertCart(con, cart, animate = false) {
     cart.group.visible = false;
     scene.add(cart.group);
     const disc = cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
+    loadLabel(cart); // hidden carts are skipped by the lazy loader; this fills in the disc's label
     if (con.m.lid && animate) { // lift the lid, drop the disc in, close it
       con.m.lid.target = 1;
       setTimeout(() => { if (cart.discMesh === disc) { con.m.slot.add(disc); con.m.lid.target = 0; } }, 450);
@@ -588,7 +597,7 @@ function ejectCart(con, toHand = true) {
   const cart = con.cart; if (!cart) return null;
   if (con.on) powerConsole(con, false);
   con.cart = null; cart.inConsole = null;
-  if (cart.discMesh) { cart.discMesh.removeFromParent(); cart.discMesh = null; if (con.m.lid) { con.m.lid.target = 1; setTimeout(() => { if (!con.cart) con.m.lid.target = 0; }, 600); } }
+  if (cart.discMesh) { cart.discMesh.removeFromParent(); cart.discMesh = null; if (con.m.lid) { const wasOpen = con.m.lid.target; con.m.lid.target = 1; if (!wasOpen) setTimeout(() => { if (!con.cart) con.m.lid.target = 0; }, 600); } }
   cart.group.visible = true;
   scene.add(cart.group);
   if (toHand) hold(cart); else returnHome(cart);
@@ -758,7 +767,9 @@ function unloadLabel(cart) {
 function createCart(game, system) {
   const sys = SYSTEMS[system];
   const { group, labelMesh } = HW.makePackageMedia(system, genericLabelMat(system)) || M.makeMediaObject(sys, genericLabelMat(system));
-  const cart = { kind: 'cart', key: 'cart:' + (game.file || game.name), system, game, group, labelMesh, dims: group.userData.dims, home: null };
+  let key = 'cart:' + (game.file || game.name);
+  for (let n = 2; items.some((x) => x.key === key); n++) key = `cart:${game.file || game.name}#${n}`; // e.g. the same ROM dropped twice
+  const cart = { kind: 'cart', key, system, game, group, labelMesh, dims: group.userData.dims, home: null };
   return registerItem(cart);
 }
 
@@ -901,10 +912,12 @@ async function createSleeve(rec, key) {
   rec.id = rec.id || 'rec' + Date.now() + (++recordSeq);
   const imgs = await Promise.all((rec.covers || []).slice(0, 16).map(loadImg));
   const s = { kind: 'sleeve', key: key || 'sleeve:' + rec.id, rec, hasRecord: true, group: M.makeSleeve(coverCanvas(rec, imgs)) };
+  markDirty();
   return registerItem(s);
 }
 function createRecord(rec) {
   const r = { kind: 'record', key: 'record:' + rec.id, rec, group: M.makeRecord(recordLabelTex(rec)) };
+  markDirty();
   return registerItem(r);
 }
 function takeRecordOut(sleeve) {
@@ -1057,7 +1070,12 @@ function actionsFor(t) {
     const name = it.m.name + (it.cart ? ' · ' + it.cart.game.name : ' · empty');
     const power = ['Power ' + (it.on ? 'off' : 'on'), () => powerConsole(it, !it.on)];
     A.e = power;
+    const lid = it.m.lid;
     if (t.part === 'power') A.click = power;
+    else if (lid && (t.part === 'lid' || /open/i.test(t.part || ''))) { // hinged lid (Dreamcast): open/close by hand; opening it stops the game
+      A.click = [lid.target ? 'Close lid' : 'Open lid', () => { if (!lid.target && it.on) powerConsole(it, false); lid.target = lid.target ? 0 : 1; }];
+      if (lid.target && it.cart) A.e = ['Take disc out', () => ejectCart(it)];
+    }
     else if (t.part === 'reset') A.click = ['Reset', () => resetConsole(it)];
     else if (kind === 'handheld') A.click = [it.on ? 'Pick up and play' : 'Pick up', () => hold(it)];
     else if (kind === 'cabinet') A.click = it.on ? ['Play', () => enterSit(it, 'play')] : power;
@@ -1237,12 +1255,14 @@ function move(dt) {
 
 // ============================================================ save / load
 function serialize() {
-  const out = { v: 1, items: [] };
+  const out = { v: 1, savedAt: Date.now(), items: [] };
   for (const it of items) {
     if (it.held && it !== held) continue;
     const o = { key: it.key, kind: it.kind };
     const g = it.group;
     if (!it.inConsole && !it.onTurntable && g.parent === scene) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
+    else if (it === held && !sit && !(it.kind === 'cart' && it.home)) { o.pos = [+camera.position.x.toFixed(4), +groundAt(camera.position).toFixed(4), +camera.position.z.toFixed(4)]; o.rotY = 0; } // in hand: drop it where you stand (shelved carts just go back to their shelf)
+    if (it.kind === 'cart' && it.offShelf && !it.home && !g.visible && !it.inConsole) continue; // didn't fit on the shelves and never taken out
     if (it.kind === 'tv') { o.model = it.model; o.source = it.source; o.filter = it.filter; o.sourceName = it.source.startsWith('ch:') ? channels[+it.source.slice(3)]?.name : it.source.startsWith('show:') ? shows[+it.source.slice(5)]?.name : null; }
     if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; }
     if (it.kind === 'plug' && it.console.plug) continue;
@@ -1258,16 +1278,22 @@ async function save() {
   dirty = false;
   const s = serialize();
   localStorage.setItem('retroden.room', JSON.stringify(s));
-  if (helper.ok) helper.post('/api/state', s).catch(() => {});
+  if (helper.ok) helper.post('/api/state', s).then((r) => { if (!r?.ok) markDirty(); }, markDirty); // retry next tick
 }
 setInterval(() => { if (dirty) save(); }, 4000);
-addEventListener('beforeunload', () => { if (dirty) localStorage.setItem('retroden.room', JSON.stringify(serialize())); });
+addEventListener('beforeunload', () => {
+  if (!dirty) return;
+  const s = JSON.stringify(serialize());
+  localStorage.setItem('retroden.room', s);
+  if (helper.ok && navigator.sendBeacon) navigator.sendBeacon(helper.base + '/api/state', new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
+});
 
-async function loadState() {
-  let s = null;
-  if (helper.ok) s = await helper.get('/api/state').catch(() => null);
-  if (!s || !s.items) s = JSON.parse(localStorage.getItem('retroden.room') || 'null');
-  return s && s.items ? s : null;
+async function loadState() { // newest of the helper's copy and this browser's
+  const h = helper.ok ? await helper.get('/api/state').catch(() => null) : null;
+  let l = null; try { l = JSON.parse(localStorage.getItem('retroden.room') || 'null'); } catch {}
+  const ok = (x) => x && Array.isArray(x.items);
+  if (ok(h) && ok(l)) return (l.savedAt || 0) > (h.savedAt || 0) ? l : h;
+  return ok(h) ? h : ok(l) ? l : null;
 }
 
 // ============================================================ default layout
@@ -1526,11 +1552,20 @@ function renderLive() {
 }
 let driveChannelData = [], driveShowData = [];
 function rebuildChannelList() {
-  const names = new Map(tvs.map((tv) => [tv, tv.source.startsWith('ch:') ? channels[+tv.source.slice(3)]?.name : null]));
-  const old = channels;
+  tvs.forEach(saveShowProgress);
+  const pick = (tv) => tv.source.startsWith('ch:') ? ['ch:', channels[+tv.source.slice(3)]] : tv.source.startsWith('show:') ? ['show:', shows[+tv.source.slice(5)]] : null;
+  const names = new Map(tvs.map((tv) => [tv, pick(tv)]));
+  const old = channels, oldShows = shows;
   buildChannels(driveChannelData, driveShowData);
   for (const ch of channels) { const o = old.find((x) => x.name === ch.name && x.kind === ch.kind); if (o && o.items.length) ch.items = o.items; }
-  for (const tv of tvs) { const n = names.get(tv); if (n) { const i = channels.findIndex((c) => c.name === n); tv.source = i >= 0 ? 'ch:' + i : SOURCE_OFF; } }
+  for (const sh of shows) { const o = oldShows.find((x) => x.name === sh.name && x.kind === sh.kind); if (o && o.items.length) sh.items = o.items; }
+  for (const tv of tvs) {
+    const n = names.get(tv); if (!n) continue;
+    const i = n[1] ? (n[0] === 'ch:' ? channels : shows).findIndex((c) => c.name === n[1].name && c.kind === n[1].kind) : -1;
+    if (i < 0) { tv.source = SOURCE_OFF; setTVSource(tv, SOURCE_OFF, { force: true }); continue; } // its channel/show is gone: stop the video too
+    tv.source = n[0] + i;
+    if (n[0] === 'show:' && tv.waiting) playShow(tv, i, tv.epIdx); // was still loading from the old list
+  }
   loadAllIA();
   renderLive();
 }
@@ -1649,7 +1684,8 @@ function renderSettings() {
   $('#s-save').onclick = async () => {
     const base = $('#s-helper').value.trim().replace(/\/$/, '');
     localStorage.setItem('retroden.helper', base); helper.base = base;
-    try { await helper.post('/api/config', { gamesDir: $('#s-games').value, tvDir: $('#s-tv').value, customDir: $('#s-custom').value }); } catch {}
+    const r = await helper.post('/api/config', { gamesDir: $('#s-games').value.trim(), tvDir: $('#s-tv').value.trim(), customDir: $('#s-custom').value.trim() }).catch(() => null);
+    if (r?.error) { toast(`Folders not saved: ${r.error} (use full paths, e.g. /Users/you/Games)`, true, 8000); return; }
     location.reload();
   };
 }
@@ -1696,7 +1732,9 @@ async function importPackageFiles(files) { // files: [{ name: 'path/in/package',
   const prefix = pj.name.slice(0, pj.name.length - 'package.json'.length);
   list = list.filter((f) => f.name.startsWith(prefix)).map((f) => ({ ...f, name: f.name.slice(prefix.length) }));
   let json; try { json = JSON.parse(await new Blob([pj.data]).text()); } catch (e) { return toast('package.json is not valid JSON: ' + e.message, true, 8000); }
-  const id = (json.id || json.name || prefix.replace(/\/$/, '') || 'package').toString().replace(/[^\w .-]/g, '').trim().slice(0, 60) || 'package';
+  let id = (json.id || json.name || prefix.replace(/\/$/, '') || 'package').toString().replace(/[^\w .-]/g, '').trim().slice(0, 60) || 'package';
+  const have = JSON.parse(localStorage.getItem('retroden.packages') || '[]');
+  if (have.includes(id) && !confirm(`A package called “${id}” is already imported. Replace it?\n(Cancel keeps both.)`)) { const base = id; for (let n = 2; have.includes(id); n++) id = `${base}-${n}`; }
   const cache = await caches.open(PKGCACHE);
   for (const k of await cache.keys()) if (k.url.startsWith(pkgUrl(id, ''))) await cache.delete(k);
   let bytes = 0;
@@ -1817,11 +1855,18 @@ function frame() {
   renderQuick();
   loadAllIA();
   // Drive video lengths are measured in the background; pick them up for the live schedule.
-  if (helper.ok) setTimeout(async () => {
-    const r = await helper.get('/api/channels').catch(() => null); if (!r) return;
-    driveChannelData = r.channels;
-    for (const c of r.channels) { const ch = channels.find((x) => x.kind === 'drive' && x.name === c.name); if (!ch || !c.files) continue; c.files.forEach((f, k) => { if (ch.items[k] && f.duration) ch.items[k].duration = f.duration; }); }
-  }, 90000);
+  // Keep asking until every file has a length (at most ~30 min).
+  let durPolls = 0;
+  const pollDurations = async () => {
+    const r = await helper.get('/api/channels').catch(() => null);
+    let missing = !r;
+    if (r) {
+      driveChannelData = r.channels || [];
+      for (const c of driveChannelData) { const ch = channels.find((x) => x.kind === 'drive' && x.name === c.name); if (!ch || !c.files) continue; c.files.forEach((f, k) => { if (f.duration) { if (ch.items[k]) ch.items[k].duration = f.duration; } else if (typeof f !== 'string') missing = true; }); }
+    }
+    if (missing && ++durPolls < 20) setTimeout(pollDurations, 90000);
+  };
+  if (helper.ok) setTimeout(pollDurations, 90000);
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
   frame();
