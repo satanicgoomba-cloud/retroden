@@ -12,12 +12,14 @@ window.addEventListener('message', (e) => {
   if (d.type === 'started') inst._attach();
   else if (d.type === 'exit') inst.onExit?.();
   else if (d.type === 'error') console.warn('[emu]', d.message);
+  else if (d.type === 'toast') inst.onToast?.(d.text);
+  else if (d.type === 'flushed') { inst._flushed?.(); inst._flushed = null; }
 });
 
 export class EmuInstance {
-  constructor({ core, romUrl, name, onExit, onStart }) {
+  constructor({ core, romUrl, name, onExit, onStart, onToast }) {
     this.id = 'emu' + ++seq;
-    this.onExit = onExit; this.onStart = onStart;
+    this.onExit = onExit; this.onStart = onStart; this.onToast = onToast;
     this.texture = null; this.aspect = 4 / 3;
     const f = document.createElement('iframe');
     f.className = 'emu-frame';
@@ -44,11 +46,19 @@ export class EmuInstance {
     this.texture.generateMipmaps = false;
     this.onStart?.(this);
   }
+  send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
+  input(index, value) { this.send({ type: 'input', index, value }); }
+  reset() { this.send({ type: 'reset' }); }
+  saveState() { this.send({ type: 'saveState' }); }
+  loadState() { this.send({ type: 'loadState' }); }
+  // write in-game saves to storage before the core is torn down
+  flush() { return new Promise((res) => { this._flushed = res; this.send({ type: 'flush' }); setTimeout(res, 1200); }); }
   get emulator() { try { return this.frame.contentWindow.EJS_emulator; } catch { return null; } }
   updateAspect() {
     if (this.video && this.video.videoWidth) this.aspect = this.video.videoWidth / this.video.videoHeight;
     return this.aspect;
   }
+  setGamepad(on) { try { this.frame.contentWindow.__active = on; } catch {} }
   setActive(on) {
     try { this.frame.contentWindow.__active = on; } catch {}
     this.frame.classList.toggle('active', on);

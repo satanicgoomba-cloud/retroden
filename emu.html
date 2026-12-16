@@ -43,6 +43,33 @@
     if (!window.__active) return;
     for (const p of real()) if (p && p.buttons[8] && p.buttons[9] && p.buttons[8].pressed && p.buttons[9].pressed) post({ type: 'exit' });
   }, 150);
+  // ---- saves: in-game saves persist in EmulatorJS's own storage; save states go to Cache Storage
+  const STATES = 'retroden-saves-v1';
+  const stateKey = () => 'https://retroden.invalid/state/' + encodeURIComponent(window.EJS_gameName);
+  const gm = () => window.EJS_emulator && window.EJS_emulator.gameManager;
+  const say = (t) => { try { window.EJS_emulator.displayMessage(t); } catch {} post({ type: 'toast', text: t }); };
+  async function saveState() {
+    try { const st = gm().getState(); const c = await caches.open(STATES); await c.put(stateKey(), new Response(st)); say('State saved'); }
+    catch (e) { say('This system cannot save states'); }
+  }
+  async function loadState() {
+    try { const c = await caches.open(STATES); const r = await c.match(stateKey()); if (!r) return say('No saved state yet (F2 saves one)'); gm().loadState(new Uint8Array(await r.arrayBuffer())); say('State loaded'); }
+    catch (e) { say('Could not load the state'); }
+  }
+  function flush() { try { gm().saveSaveFiles(); gm().FS.syncfs(false, () => post({ type: 'flushed' })); } catch { post({ type: 'flushed' }); } }
+  setInterval(() => { try { if (window.EJS_emulator && window.EJS_emulator.started) gm().saveSaveFiles(); } catch {} }, 20000);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'F2') { e.preventDefault(); saveState(); }
+    if (e.code === 'F4') { e.preventDefault(); loadState(); }
+  }, true);
+  window.addEventListener('message', (e) => {
+    const d = e.data; if (!d || d.to !== 'retroden-emu') return;
+    if (d.type === 'input') { try { gm().simulateInput(d.player || 0, d.index, d.value); } catch {} }
+    if (d.type === 'reset') { try { gm().restart(); say('Reset'); } catch {} }
+    if (d.type === 'saveState') saveState();
+    if (d.type === 'loadState') loadState();
+    if (d.type === 'flush') flush();
+  });
   window.addEventListener('error', (e) => post({ type: 'error', message: String(e.message || e) }));
 })();
 </script>

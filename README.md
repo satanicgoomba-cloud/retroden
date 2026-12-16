@@ -24,6 +24,12 @@ A browser-based retro game room for macOS, inspired by EmuVR: walk around a den 
    ```
    Cartridge labels come from your Custom/Labels first, then libretro box art by ROM name (No-Intro naming), then a generated label.
 
+## Your own models (packages)
+Every console, handheld, arcade cabinet, controller, TV and cartridge starts as a simple box stand-in. Put your own `.glb` models and names in `RetroDen/Packages/<name>/package.json` (or import a folder/.zip in Settings → Model packages) and they replace the boxes. Packages stay on your machine and are never uploaded. Full guide: [PACKAGES.md](PACKAGES.md).
+
+## Hardware
+Consoles plug into TVs with AV cables (click the plug, then click a TV input). Pick up a controller to play while standing; pick up a handheld to play it in your hands; the arcade cabinet has its own screen. Power and reset buttons work, in-game saves are kept automatically, and F2 / F4 save and load states.
+
 ## Live TV
 Every channel is a looping schedule computed from the clock, so it's always "on air" with no server: flip to a channel and you land mid-show, and every TV agrees on what's playing. Six Internet Archive channels come preinstalled (cartoons, classic TV, commercials, movies, silent films, Prelinger). Add your own in Tab → Live TV with archive.org links, item ids, `collection:<id>` or `search:<words>`. Archive video streams through the local helper (archive.org's file servers don't allow it to be drawn onto a 3D screen directly).
 

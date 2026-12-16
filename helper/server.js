@@ -9,7 +9,7 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -60,6 +60,7 @@ function defaultConfig() {
     tvDir: pickDir(base, ['Channels', 'TV']),
     showsDir: pickDir(base, ['Shows']),
     customDir: path.join(base, 'Custom'),
+    packagesDir: pickDir(base, ['Packages']),
     dolphinApp: '/Applications/Dolphin.app',
     retroarchApp: '/Applications/RetroArch.app',
     coresDir: path.join(HOME, 'Library', 'Application Support', 'RetroArch', 'cores'),
@@ -70,6 +71,7 @@ function defaultConfig() {
 let config = defaultConfig();
 try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) }; } catch {}
 if (!config.showsDir) config.showsDir = path.join(path.dirname(config.tvDir), 'Shows');
+if (!config.packagesDir) config.packagesDir = path.join(path.dirname(config.tvDir), 'Packages');
 const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
 // Google Drive installed after the helper? Move the library onto Drive if we were on the local fallback.
 (function adoptDrive() {
@@ -78,7 +80,7 @@ const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, nu
   const fallback = path.join(HOME, 'RetroDen Library');
   if (![config.gamesDir, config.tvDir, config.customDir].every((d) => d && d.startsWith(fallback))) return;
   const d = defaultConfig();
-  Object.assign(config, { driveRoot: drive, gamesDir: d.gamesDir, tvDir: d.tvDir, showsDir: d.showsDir, customDir: d.customDir });
+  Object.assign(config, { driveRoot: drive, gamesDir: d.gamesDir, tvDir: d.tvDir, showsDir: d.showsDir, customDir: d.customDir, packagesDir: d.packagesDir });
   try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {}
   console.log('[retroden] Google Drive detected; library moved to', path.dirname(d.gamesDir));
 })();
@@ -86,7 +88,7 @@ setInterval(() => { if (!config.driveRoot && detectDriveRoot()) process.exit(0);
 if (!fs.existsSync(CONFIG_FILE)) saveConfig();
 
 function ensureLibraryFolders() {
-  for (const d of [config.gamesDir, config.tvDir, config.showsDir, config.customDir]) {
+  for (const d of [config.gamesDir, config.tvDir, config.showsDir, config.customDir, config.packagesDir]) {
     try { fs.mkdirSync(d, { recursive: true }); } catch {}
   }
   for (const d of ['Labels', 'Posters', 'Misc']) {
@@ -105,6 +107,7 @@ function ensureLibraryFolders() {
         'On demand: Shows/<Show Name>/<episodes, any subfolders>',
         'Custom cartridge labels: Custom/Labels/<System Folder>/<rom name without extension>.png',
         'Posters: Custom/Posters/*.png     Room textures: Custom/Misc/wallpaper.png, floor.png',
+        'Your own models and names: Packages/<Package Name>/package.json + .glb files (see PACKAGES.md in the RetroDen repo)',
       ].join('\n'));
     } catch {}
   }
@@ -129,8 +132,21 @@ async function walk(dir, filter, rel = '', out = [], depth = 0) {
   return out;
 }
 
+// Local model packages: Packages/<folder>/package.json (+ .glb files). Read straight off disk, never uploaded.
+async function packages() {
+  const out = [];
+  let entries = [];
+  try { entries = await fsp.readdir(config.packagesDir, { withFileTypes: true }); } catch { return { packages: out, dir: config.packagesDir }; }
+  for (const e of entries) {
+    if (!e.isDirectory() || isHidden(e.name)) continue;
+    try { out.push({ folder: e.name, json: JSON.parse(await fsp.readFile(path.join(config.packagesDir, e.name, 'package.json'), 'utf8')) }); }
+    catch (err) { out.push({ folder: e.name, error: err.code === 'ENOENT' ? 'no package.json' : 'package.json: ' + err.message }); }
+  }
+  return { packages: out, dir: config.packagesDir };
+}
+
 function rootFor(name) {
-  return { games: config.gamesDir, tv: config.tvDir, shows: config.showsDir, custom: config.customDir }[name];
+  return { games: config.gamesDir, tv: config.tvDir, shows: config.showsDir, custom: config.customDir, packages: config.packagesDir }[name];
 }
 
 function safeJoin(root, rel) {
@@ -401,7 +417,7 @@ const server = http.createServer(async (req, res) => {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config, driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations'] });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config, driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages'] });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, config);
         const body = await readBody(req);
@@ -413,6 +429,7 @@ const server = http.createServer(async (req, res) => {
       case '/api/channels': return send(res, 200, await channels());
       case '/api/custom': return send(res, 200, await custom());
       case '/api/shows': return send(res, 200, await shows());
+      case '/api/packages': return send(res, 200, await packages());
       case '/proxy': return proxy(req, res, u);
       case '/api/launch': return send(res, 200, launchNative(await readBody(req)));
       case '/api/stop-native': if (nativeProc) nativeProc.kill(); return send(res, 200, { ok: true });

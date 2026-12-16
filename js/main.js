@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import * as M from './models.js';
+import * as HW from './hardware.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture } from './emu.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 
 const $ = (s) => document.querySelector(s);
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 // ============================================================ helper (local Drive bridge)
 const helper = {
@@ -127,7 +128,9 @@ async function buildRoom() {
 
 // ============================================================ TVs, Live TV, on-demand shows
 const tvs = [];
-const SOURCE_AV = 'av', SOURCE_OFF = 'off', SOURCE_CAPTURE = 'capture';
+const SOURCE_AV = 'av:0', SOURCE_OFF = 'off', SOURCE_CAPTURE = 'capture';
+const isAV = (s) => s === 'av' || (s || '').startsWith('av:');
+const avIdx = (s) => ((s || '').startsWith('av:') ? +s.slice(3) : 0);
 let shows = [];      // { name, kind: 'drive'|'ia', items: [{ title, url, duration, source }] }
 let lastTV = null;   // the TV you last looked at (menu "Watch" buttons tune this one)
 const progress = JSON.parse(localStorage.getItem('retroden.progress') || '{}');
@@ -148,13 +151,17 @@ function itemUrl(item, startAt = 0) {
 }
 
 function createTV(model, key) {
-  const m = M.makeTV(model);
-  const tv = { kind: 'tv', key: key || `tv:${model}:${Date.now()}`, model, group: m.group, m, source: SOURCE_AV, filter: 'default', video: null, videoTex: null, staticUntil: 0, capture: null, osd: M.makeOSD(), osdUntil: 0 };
+  const builtin = M.TV_MODELS[model]?.name || model;
+  const m = HW.makePackageTV(model, builtin) || M.makeTV(model);
+  if (!m.custom) m.name = HW.nameFor('tvs', model, m.name);
+  m.group.updateMatrixWorld(true);
+  const tv = { kind: 'tv', jacks: null, inputs: null, key: key || `tv:${model}:${Date.now()}`, model, group: m.group, m, source: SOURCE_AV, filter: 'default', video: null, videoTex: null, staticUntil: 0, capture: null, osd: M.makeOSD(), osdUntil: 0 };
   m.screen.material.uniforms.osdMap.value = tv.osd.texture;
   applyTVFilter(tv);
   tv.light = new THREE.PointLight(0x9fb8ff, 0, 3.2, 1.8);
   tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
   m.group.add(tv.light);
+  tv.jacks = HW.addJacks(tv, model); tv.inputs = tv.jacks.map(() => null);
   tvs.push(tv);
   return registerItem(tv);
 }
@@ -165,10 +172,10 @@ function filterFor(tv) {
 function applyTVFilter(tv) { M.applyFilter(tv.m.screen, filterFor(tv)); }
 
 const chNum = (i) => String(i + 2).padStart(2, '0'); // channels start at 02, like old sets
-function tvSources() { return [SOURCE_OFF, SOURCE_AV, ...channels.map((c, i) => 'ch:' + i)]; }
+function tvSources(tv) { return [SOURCE_OFF, ...(tv?.inputs || [null]).map((_, i) => 'av:' + i), ...channels.map((c, i) => 'ch:' + i)]; }
 function sourceLabel(src) {
   if (src === SOURCE_OFF) return 'Off';
-  if (src === SOURCE_AV) return 'AV (console)';
+  if (isAV(src)) return `AV ${avIdx(src) + 1}`;
   if (src === SOURCE_CAPTURE) return 'Window capture';
   if (src.startsWith('show:')) { const s = shows[+src.slice(5)]; return s ? 'On demand · ' + s.name : 'Show'; }
   const i = +src.slice(3), c = channels[i];
@@ -185,7 +192,7 @@ function setTVSource(tv, src, opts = {}) {
   else if (src.startsWith('show:')) playShow(tv, +src.slice(5), opts.episode);
   else {
     if (tv.video) { tv.video.pause(); tv.video.removeAttribute('src'); tv.video.load(); }
-    if (src === SOURCE_AV) { const c = consolesFor(tv).find((x) => x.on) || consolesFor(tv)[0]; showOSD(tv, 'AV', c ? c.m.name : 'no console'); }
+    if (isAV(src)) { const c = tv.inputs?.[avIdx(src)]; showOSD(tv, 'AV' + (avIdx(src) + 1), c ? c.m.name : 'nothing plugged in'); }
   }
   if (src === SOURCE_CAPTURE && !tv.capture) {
     captureWindowTexture().then((c) => { tv.capture = c; c.stream.getVideoTracks()[0].onended = () => { if (tv.capture === c) tv.capture = null; }; })
@@ -194,8 +201,8 @@ function setTVSource(tv, src, opts = {}) {
   markDirty();
 }
 function cycleChannel(tv, dir) {
-  const list = tvSources();
-  let i = list.indexOf(tv.source); if (i < 0) i = 1;
+  const list = tvSources(tv);
+  let i = list.indexOf(tv.source === 'av' ? 'av:0' : tv.source); if (i < 0) i = 1;
   setTVSource(tv, list[(i + dir + list.length) % list.length]);
 }
 
@@ -309,12 +316,119 @@ function buildChannels(driveChannels, driveShows) {
 }
 async function loadAllIA() { for (const ch of channels) if (ch.kind === 'ia' && !ch.items.length && !ch.loading) await loadIAChannel(ch); }
 
-function consolesFor(tv) { return items.filter((i) => i.kind === 'console' && i.linkedTV === tv); }
-function linkConsole(c) {
-  let best = null, bd = 4.0;
-  const p = c.group.getWorldPosition(new THREE.Vector3());
-  for (const tv of tvs) { const d = tv.group.getWorldPosition(new THREE.Vector3()).distanceTo(p); if (d < bd) { bd = d; best = tv; } }
-  c.linkedTV = best;
+// ---- AV inputs, cables and controllers (EmuVR-style: everything is physical)
+function consolesFor(tv) { return (tv.inputs || []).filter(Boolean); }
+function activeConsole(tv) { return isAV(tv.source) ? tv.inputs?.[avIdx(tv.source)] || null : null; }
+function onConsole(tv) { const c = activeConsole(tv); return c && c.on ? c : null; }
+const _down = new THREE.Raycaster(); _down.far = 3;
+function groundAt(p) { // top of whatever surface is under p (furniture or floor)
+  _down.set(new THREE.Vector3(p.x, p.y + 0.6, p.z), new THREE.Vector3(0, -1, 0));
+  const h = _down.intersectObjects(surfaces, true)[0];
+  return h ? h.point.y : 0;
+}
+function plugIn(con, tv, input) {
+  if (!con.plugItem) return false;
+  if (con.plug) unplug(con, true);
+  if (input == null || input < 0) input = tv.inputs.findIndex((x) => !x);
+  if (input < 0) input = 0;
+  if (tv.inputs[input]) unplug(tv.inputs[input]);
+  tv.inputs[input] = con; con.plug = { tv, input }; con.linkedTV = tv;
+  const p = con.plugItem.group;
+  tv.jacks[input].add(p); p.position.set(0.02, 0, 0); p.rotation.set(0, Math.PI / 2, 0);
+  con.plugItem.held = false; if (held === con.plugItem) held = null;
+  if (con.on && !sit) setTVSource(tv, 'av:' + input);
+  rebuildTargets(); markDirty();
+  return true;
+}
+function unplug(con, keepPlug) {
+  if (!con.plug) return;
+  const { tv, input } = con.plug;
+  if (tv.inputs[input] === con) tv.inputs[input] = null;
+  con.plug = null; con.linkedTV = null;
+  if (!keepPlug) dropPlug(con);
+  markDirty();
+}
+function dropPlug(con) { // lay the plug down behind its console
+  const p = con.plugItem.group; scene.add(p); con.plugItem.held = false;
+  const w = con.group.localToWorld(new THREE.Vector3(con.m.size[0] * 0.25, 0, -con.m.size[2] / 2 - 0.07));
+  w.y = groundAt(w) + 0.007;
+  p.position.copy(w); p.rotation.set(0, con.group.rotation.y, 0);
+}
+function freeTVNear(con, maxDist) {
+  const p = con.group.getWorldPosition(new THREE.Vector3());
+  return tvs.map((tv) => ({ tv, d: tv.group.getWorldPosition(new THREE.Vector3()).distanceTo(p) }))
+    .filter((x) => x.d < maxDist && x.tv.inputs.some((i) => !i)).sort((a, b) => a.d - b.d)[0]?.tv || null;
+}
+function autoPlug(con, maxDist = 3) {
+  if (!con.plugItem || con.plug || con.plugItem.held) return;
+  const tv = freeTVNear(con, maxDist);
+  if (tv) plugIn(con, tv);
+}
+function homePads(con, force) { // controllers rest in front of their console
+  const [w, , d] = con.m.size, n = con.pads.length;
+  con.pads.forEach((pad, i) => {
+    if (pad.held) return;
+    const cp = con.group.getWorldPosition(new THREE.Vector3());
+    if (!force && pad.placed && pad.group.position.distanceTo(cp) < 1.6) return;
+    scene.add(pad.group);
+    // beside the console (left, right, then in front), on whatever it's sitting on
+    const side = i % 2 ? 1 : -1, row = Math.floor(i / 2);
+    const lp = new THREE.Vector3(side * (w / 2 + 0.1 + row * 0.15), 0.3, d * 0.1);
+    const wp = con.group.localToWorld(lp);
+    const top = groundAt(wp), conY = con.group.getWorldPosition(_v1).y;
+    if (Math.abs(top - conY) > 0.05) { lp.set(side * 0.1, 0.3, d / 2 + 0.1); con.group.localToWorld(wp.copy(lp)); }
+    wp.y = groundAt(wp);
+    pad.group.position.copy(wp); pad.group.rotation.set(0, con.group.rotation.y + side * 0.2, 0);
+    pad.placed = true;
+  });
+}
+// The console whose game is getting keyboard/gamepad input while you stand in the room:
+// you're holding its controller, or holding the handheld itself.
+function playingWith() {
+  if (!held || sit) return null;
+  const con = held.kind === 'pad' ? held.console : held.kind === 'console' && held.m.kind === 'handheld' ? held : null;
+  return con && con.on && con.emu ? con : null;
+}
+const PAD_KEYS = { ArrowUp: 4, ArrowDown: 5, ArrowLeft: 6, ArrowRight: 7, KeyX: 8, KeyZ: 0, KeyS: 9, KeyA: 1, KeyQ: 10, KeyW: 11, Enter: 3, ShiftRight: 2, Backspace: 2 };
+const STICK_KEYS = { ArrowRight: 16, ArrowLeft: 17, ArrowDown: 18, ArrowUp: 19 };
+const padDown = new Map(); // code -> [emu, index]
+function padKey(con, code) { return con.system === 'n64' && code in STICK_KEYS ? [STICK_KEYS[code], 0x7fff] : code in PAD_KEYS ? [PAD_KEYS[code], 1] : null; }
+function releasePadKeys() { for (const [, [emu, idx]] of padDown) emu.input(idx, 0); padDown.clear(); }
+let ctlEmu = null;
+const _a = new THREE.Vector3(), _b = new THREE.Vector3();
+function updateHardware(now) {
+  const pw = playingWith();
+  const want = pw?.emu || null;
+  if (want !== ctlEmu) { if (ctlEmu && !(sit && sit.console?.emu === ctlEmu)) ctlEmu.setGamepad(false); releasePadKeys(); ctlEmu = want; if (want) { want.setGamepad(true); want.resumeAudio(); } }
+  for (const con of items) {
+    if (con.kind !== 'console') continue;
+    if (con.m.screen) updateSelfScreen(con, now);
+    if (con.cable) {
+      con.m.avOut.getWorldPosition(_a);
+      con.plugItem.group.localToWorld(_b.set(0, 0, 0.02));
+      con.cable.update(_a, _b);
+      if (con.plug && !held && _a.distanceTo(_b) > 6) { unplug(con); toast(`${con.m.name}'s AV cable came out — it's too far from the TV.`); }
+    }
+    for (const pad of con.pads) if (pad.cord) { con.m.padPorts[pad.index].getWorldPosition(_a); pad.group.localToWorld(_b.copy(pad.cordAt)); pad.cord.update(_a, _b); }
+  }
+}
+function updateSelfScreen(con, now) {
+  const u = con.m.screen.material.uniforms;
+  if (!u) return;
+  u.time.value = now / 1000;
+  let mode = 0, tex = null, aspect = 4 / 3;
+  if (con.on) {
+    if (con.native) { tex = con.native.texture; mode = 2; aspect = con.native.video.videoWidth / con.native.video.videoHeight || 4 / 3; }
+    else if (con.emu?.texture) { tex = con.emu.texture; mode = 2; aspect = con.emu.updateAspect(); }
+    else mode = 1;
+  }
+  u.mode.value = mode; u.osd.value = 0;
+  if (tex) { u.map.value = tex; u.texAspect.value.set(aspect, 1); }
+  if (con.emu) {
+    const d = con.group.getWorldPosition(_v1).distanceTo(camera.position);
+    const mine = held === con || (sit && sit.console === con);
+    con.emu.setVolume(mine || settings.tvAudio === 'room' ? 1 : sit ? 0.2 * falloff(d, settings.tvRadius) : falloff(d, settings.tvRadius));
+  }
 }
 
 const _camInv = new THREE.Quaternion(), _rel = new THREE.Vector3();
@@ -327,12 +441,12 @@ function updateTV(tv, now, camPos) {
   const isVideo = tv.source.startsWith('ch:') || tv.source.startsWith('show:');
   if (tv.source === SOURCE_OFF) mode = 0;
   else if (now < tv.staticUntil) mode = 1;
-  else if (tv.source === SOURCE_AV) {
-    const c = consolesFor(tv).find((x) => x.on);
+  else if (isAV(tv.source)) {
+    const c = onConsole(tv);
     if (c && c.native) { tex = c.native.texture; mode = 2; aspect = c.native.video.videoWidth / c.native.video.videoHeight || 4 / 3; }
     else if (c && c.emu && c.emu.texture) { tex = c.emu.texture; mode = 2; aspect = c.emu.updateAspect(); }
     else if (c) mode = 1;
-    else mode = tv.m.crt && tv.model !== 'silver03' ? 1 : 3;
+    else mode = activeConsole(tv) ? 3 : tv.m.crt && tv.model !== 'silver03' ? 1 : 3;
   } else if (tv.source === SOURCE_CAPTURE) {
     if (tv.capture) { tex = tv.capture.texture; mode = 2; aspect = tv.capture.video.videoWidth / tv.capture.video.videoHeight || 16 / 9; } else mode = 3;
   } else if (tv.video && !tv.waiting && tv.video.readyState >= 2) { tex = tv.videoTex; mode = 2; aspect = tv.video.videoWidth / tv.video.videoHeight || 4 / 3; }
@@ -360,39 +474,42 @@ function updateTV(tv, now, camPos) {
       tv.audio.pan.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.08);
     } else { tv.video.volume = vol; tv.video.muted = !userInteracted; }
   }
-  for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(tv.source === SOURCE_AV ? vol : 0);
+  for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(c === activeConsole(tv) ? vol : 0);
 }
 
 // ============================================================ consoles
 let consoleSeq = 0;
 function createConsole(system, key) {
   const sys = SYSTEMS[system];
-  const m = M.makeConsole(sys.console);
-  if (sys.console === 'motion') {
-    const r1 = M.makeMotionRemote(true); r1.position.set(0.1, 0, 0.27); r1.rotation.y = -0.2; m.group.add(r1);
-    const r2 = M.makeMotionRemote(false); r2.position.set(0.17, 0, 0.27); r2.rotation.y = -0.1; m.group.add(r2);
-  } else {
-    const pad = M.makeGamepad(m.color);
-    pad.position.set(0.1, 0, 0.22); pad.rotation.y = -0.3; m.group.add(pad);
+  const m = HW.makeHardware(system, sys.label);
+  const c = { kind: 'console', key: key || `console:${system}:${++consoleSeq}:${Date.now() % 100000}`, system, group: m.group, m, cart: null, on: false, emu: null, native: null, linkedTV: null, plug: null, pads: [], plugItem: null };
+  if (m.screen) M.applyFilter(m.screen, m.kind === 'cabinet' ? 'arcade' : 'clean');
+  registerItem(c);
+  if (m.kind === 'console') {
+    c.plugItem = registerItem({ kind: 'plug', key: c.key + ':av', console: c, group: HW.makePlug() });
+    c.cable = new HW.Cord(scene, 0.0035);
+    m.padPorts.forEach((_, i) => {
+      const ctl = HW.makeController(system, m.padType, HW.HARDWARE[system]?.color);
+      const pad = registerItem({ kind: 'pad', key: `${c.key}:pad${i + 1}`, console: c, index: i, group: ctl.group, cordAt: ctl.cordAt, placed: false });
+      if (!ctl.wireless) pad.cord = new HW.Cord(scene, 0.0025);
+      c.pads.push(pad);
+    });
   }
-  const c = { kind: 'console', key: key || `console:${system}:${++consoleSeq}:${Date.now() % 100000}`, system, group: m.group, m, cart: null, on: false, emu: null, native: null, linkedTV: null };
-  return registerItem(c);
+  return c;
 }
 
 function insertCart(con, cart) {
   if (con.cart) ejectCart(con, false);
   con.cart = cart; cart.inConsole = con;
   const sys = SYSTEMS[cart.system];
-  if (con.m.slotType === 'disc' || con.m.slotType === 'vdisc' || con.m.slotType === 'tray') {
+  if (con.m.slotType === 'disc') {
     cart.group.visible = false;
     cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
-    if (con.m.slotType === 'vdisc') { cart.discMesh.rotation.z = Math.PI / 2; cart.discMesh.position.z = -0.036; }
-    if (con.m.slotType === 'tray') { cart.discMesh.position.set(0, 0, 0.045); cart.discMesh.scale.setScalar(0.9); }
     con.m.slot.add(cart.discMesh);
     scene.add(cart.group);
   } else {
     con.m.slot.add(cart.group);
-    cart.group.position.set(0, -cart.dims[1] * (con.m.slotType === 'front' || con.m.slotType === 'frontcard' ? 0.25 : 0.45), 0);
+    cart.group.position.set(0, -cart.dims[1] * (con.m.slotType === 'front' ? 0.25 : 0.45), 0);
     cart.group.rotation.set(0, 0, 0);
     cart.group.visible = true;
   }
@@ -415,33 +532,40 @@ async function powerConsole(con, on) {
   if (on === con.on) return;
   if (on && !con.cart) { toast('No game inserted — put a cartridge or disc in first.'); return; }
   con.on = on;
-  con.m.led.material = con.m.led.material.clone();
   con.m.led.material.emissiveIntensity = on ? 3 : 0;
-  if (!con.linkedTV) linkConsole(con);
   if (on) {
-    const tv = con.linkedTV;
-    if (tv && tv.source !== SOURCE_AV) setTVSource(tv, SOURCE_AV);
+    if (con.m.kind === 'console') {
+      if (con.plug) setTVSource(con.plug.tv, 'av:' + con.plug.input);
+      else toast(`${con.m.name} isn't plugged into a TV. Grab the AV plug behind it and click a TV.`, false, 6000);
+    }
     const g = con.cart.game, sys = SYSTEMS[con.cart.system];
     if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.ok) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
       if (!r.ok) { toast(r.error || 'Could not launch RetroArch', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
-      toast(`RetroArch started (${r.core}). Choose the RetroArch window to show it on the TV.`, false, 7000);
-      try { con.native = await captureWindowTexture(); } catch { toast('No window selected. RetroArch is still running in its own window.', true); }
+      toast(`${r.core ? 'RetroArch (' + r.core + ')' : 'Emulator'} started. Choose its window to show it on the screen.`, false, 7000);
+      try { con.native = await captureWindowTexture(); } catch { toast('No window selected. The game is still running in its own window.', true); }
     } else {
       const romUrl = await romSource(g);
       if (!con.on) return;
       con.emu = new EmuInstance({
         core: sys.core, romUrl, name: `${con.cart.system}-${g.name}`,
         onExit: () => exitSit(),
-        onStart: () => { if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) autoCache(g); },
+        onToast: (t) => toast(t, false, 2000),
+        onStart: () => { if ((sit && sit.console === con) || playingWith() === con) con.emu.setGamepad(true); if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) autoCache(g); },
       });
     }
   } else {
     if (sit && sit.console === con) exitSit();
-    con.emu?.destroy(); con.emu = null;
+    const e = con.emu; con.emu = null;
+    if (e) e.flush().then(() => e.destroy()); // write in-game saves first
     if (con.native) { con.native.stop(); con.native = null; helper.post('/api/stop-native', {}).catch(() => {}); }
   }
+  markDirty();
+}
+function resetConsole(con) {
+  if (!con.on) return toast('It’s off.');
+  if (con.emu) con.emu.reset(); else toast('Reset the game from the emulator window.');
 }
 
 // ============================================================ cartridges / discs
@@ -490,7 +614,7 @@ function unloadLabel(cart) {
 
 function createCart(game, system) {
   const sys = SYSTEMS[system];
-  const { group, labelMesh } = M.makeMediaObject(sys, genericLabelMat(system));
+  const { group, labelMesh } = HW.makePackageMedia(system, genericLabelMat(system)) || M.makeMediaObject(sys, genericLabelMat(system));
   const cart = { kind: 'cart', key: 'cart:' + (game.file || game.name), system, game, group, labelMesh, dims: group.userData.dims, home: null };
   return registerItem(cart);
 }
@@ -695,23 +819,27 @@ function hold(item) {
   if (held && held !== item) returnOrDrop(held);
   held = item; item.held = true; heldRot = 0;
   camera.add(item.group);
-  const big = item.kind === 'tv' || item.kind === 'turntable';
-  const dist = item.kind === 'tv' ? 1.3 : item.kind === 'console' ? 0.55 : item.kind === 'sleeve' || item.kind === 'record' ? 0.5 : 0.32;
-  item.group.position.set(big ? 0 : 0.08, big ? -0.6 : -0.1, -dist);
+  if (item.kind === 'plug' && item.console.plug) unplug(item.console, true);
+  const cab = item.kind === 'console' && item.m.kind === 'cabinet', hh = item.kind === 'console' && item.m.kind === 'handheld';
+  const big = item.kind === 'tv' || item.kind === 'turntable' || cab;
+  const dist = cab ? 1.7 : item.kind === 'tv' ? 1.3 : hh ? 0.26 : item.kind === 'console' ? 0.55 : item.kind === 'pad' ? 0.34 : item.kind === 'sleeve' || item.kind === 'record' ? 0.5 : 0.32;
+  item.group.position.set(big || hh ? 0 : 0.08, cab ? -1.5 : big ? -0.6 : hh ? -0.075 : item.kind === 'pad' ? -0.16 : -0.1, -dist);
   item.group.rotation.set(item.kind === 'record' ? 1.1 : 0.12, item.kind === 'cart' && item.dims ? 0 : 0, 0);
   rebuildTargets();
 }
 function placeAt(item, pos, rotY) {
   scene.add(item.group); item.held = false;
   item.group.position.copy(pos); item.group.rotation.set(0, rotY, 0);
-  if (item.kind === 'console') linkConsole(item);
-  if (item.kind === 'tv') items.filter((i) => i.kind === 'console').forEach(linkConsole);
+  if (item.kind === 'console' && item.m.kind === 'console') { autoPlug(item, 1.6); homePads(item); if (!item.plug && !item.plugItem.held && item.plugItem.group.parent === scene && item.plugItem.group.position.distanceTo(pos) > 1.2) dropPlug(item); }
+  if (item.kind === 'pad') item.placed = true;
   if (held === item) held = null;
   rebuildTargets(); markDirty();
 }
 function returnOrDrop(item) {
   held = null; item.held = false;
   if (item.kind === 'cart' && item.home) return returnHome(item);
+  if (item.kind === 'pad') { homePads(item.console, true); rebuildTargets(); return; }
+  if (item.kind === 'plug') { dropPlug(item.console); rebuildTargets(); return; }
   const p = new THREE.Vector3(camera.position.x, 0, camera.position.z);
   placeAt(item, p, yaw());
 }
@@ -748,9 +876,27 @@ function actionsFor(t) {
       A.click = turntable.record ? ['Turntable already has a record', null] : ['Put record on turntable', () => putOnTurntable(held)];
     } else if (held.kind === 'record' && it && it.kind === 'sleeve' && it.rec.id === held.rec.id && !it.hasRecord) {
       A.click = ['Slide back into sleeve', () => { const r = held; held = null; removeItem(r); it.hasRecord = true; markDirty(); }];
+    } else if (held.kind === 'plug' && it && it.kind === 'tv') {
+      const n = it.inputs.findIndex((x) => !x), input = n < 0 ? 0 : n;
+      A.click = [`Plug into ${it.m.name} · AV ${input + 1}${n < 0 ? ' (replaces ' + it.inputs[0].m.name + ')' : ''}`, () => plugIn(held.console, it, input)];
+    } else if (held.kind === 'plug') {
+      A.click = ['Point at a TV to plug in', null];
     } else if (t && t.normal.y > 0.55) {
       A.click = ['Place', () => placeAt(held, t.hit.point, yaw() + heldRot)];
     }
+    if (held.kind === 'pad') {
+      const con = held.console;
+      A.title = `${con.m.name} · controller ${held.index + 1}` + (playingWith() ? ` · playing ${con.cart.game.name}` : con.on ? '' : ' · console is off');
+      if (playingWith()) A.play = true;
+      A.q = ['Put down (F)', () => returnOrDrop(held)];
+      return A;
+    }
+    if (held.kind === 'console' && held.m.kind === 'handheld') {
+      A.title = held.m.name + (held.cart ? ' · ' + held.cart.game.name : ' · no game');
+      A.e = [held.on ? 'Power off' : 'Power on', () => powerConsole(held, !held.on)];
+      if (playingWith()) A.play = true;
+    }
+    if (held.kind === 'plug') { A.title = `AV cable · ${held.console.m.name}`; A.q = ['Drop the plug', () => returnOrDrop(held)]; return A; }
     if (held.kind === 'sleeve' && held.hasRecord) A.e = ['Slide record out', () => takeRecordOut(held)];
     A.q = [held.kind === 'cart' && held.home ? 'Put back on shelf' : 'Drop', () => returnOrDrop(held)];
     return A;
@@ -760,16 +906,29 @@ function actionsFor(t) {
     if (it.inConsole) { A.click = ['Eject ' + it.game.name, () => ejectCart(it.inConsole)]; A.e = [it.inConsole.on ? 'Power off' : 'Power on', () => powerConsole(it.inConsole, !it.inConsole.on)]; }
     else A.click = ['Pick up ' + it.game.name, () => { if (!it.labelState) loadLabel(it); hold(it); }];
   } else if (it.kind === 'console') {
+    const kind = it.m.kind;
     const name = it.m.name + (it.cart ? ' · ' + it.cart.game.name : ' · empty');
-    A.e = [it.on ? 'Power off' : 'Power on', () => powerConsole(it, !it.on)];
-    A.click = it.on && it.linkedTV ? ['Sit and play', () => enterSit(it.linkedTV, 'play')] : !it.on ? ['Power on', () => powerConsole(it, true)] : null;
-    A.g = ['Move console', () => { if (it.on) powerConsole(it, false); hold(it); }];
-    A.title = name + (it.linkedTV ? ` → ${it.linkedTV.m.name}` : ' (no TV nearby)');
+    const power = ['Power ' + (it.on ? 'off' : 'on'), () => powerConsole(it, !it.on)];
+    A.e = power;
+    if (t.part === 'power') A.click = power;
+    else if (t.part === 'reset') A.click = ['Reset', () => resetConsole(it)];
+    else if (kind === 'handheld') A.click = [it.on ? 'Pick up and play' : 'Pick up', () => hold(it)];
+    else if (kind === 'cabinet') A.click = it.on ? ['Play', () => enterSit(it, 'play')] : power;
+    else A.click = it.on && it.plug ? ['Sit and play', () => enterSit(it.plug.tv, 'play')] : !it.on ? power : null;
+    A.g = ['Move ' + (kind === 'handheld' ? 'handheld' : kind === 'cabinet' ? 'cabinet' : 'console'), () => hold(it)];
+    A.title = name + (kind !== 'console' ? '' : it.plug ? ` → ${it.plug.tv.m.name} AV ${it.plug.input + 1}` : ' · not plugged in');
+  } else if (it.kind === 'plug') {
+    A.title = `AV cable · ${it.console.m.name}` + (it.console.plug ? ` (in ${it.console.plug.tv.m.name} AV ${it.console.plug.input + 1})` : '');
+    A.click = [it.console.plug ? 'Unplug' : 'Pick up plug', () => hold(it)];
+  } else if (it.kind === 'pad') {
+    const con = it.console;
+    A.title = `${con.m.name} · controller ${it.index + 1}` + (con.on && con.emu ? ' · pick up to play' : '');
+    A.click = ['Pick up controller', () => hold(it)];
   } else if (it.kind === 'tv') {
     lastTV = it;
     A.title = it.m.name + ' · ' + sourceLabel(it.source) + ((it.source.startsWith('ch:') || it.source.startsWith('show:')) && it.nowPlaying && !it.waiting ? ' · ' + it.nowPlaying : '');
-    const con = consolesFor(it).find((c) => c.on);
-    if (it.source === SOURCE_AV && con) A.e = A.click = ['Sit and play ' + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
+    const con = onConsole(it);
+    if (isAV(it.source) && con) A.e = A.click = ['Sit and play ' + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
     else if (it.source !== SOURCE_OFF) A.e = A.click = ['Sit and watch', () => enterSit(it, 'watch')];
     else A.e = A.click = ['Turn on', () => setTVSource(it, SOURCE_AV)];
     A.ch = true;
@@ -806,7 +965,8 @@ function renderHint() {
   if (A.g) parts.push(`<span class="k"><b>G</b> ${esc(A.g[0])}</span>`);
   if (A.ch) parts.push(`<span class="k"><b>[ ]</b> channel</span>`);
   if (A.q) parts.push(`<span class="k"><b>Q</b> ${esc(A.q[0])}</span>`);
-  if (held) parts.push(`<span class="k"><b>R</b> rotate</span>`);
+  if (A.play) parts.push(`<span class="k"><b>Arrows</b> move · <b>Z X A S</b> buttons · <b>Q W</b> shoulders · <b>Enter</b> start · <b>⇧</b> select · <b>F2/F4</b> save/load state · <b>F</b> put down</span>`);
+  else if (held) parts.push(`<span class="k"><b>R</b> rotate</span>`);
   const html = parts.join(' ');
   if (h._last !== html) { h.innerHTML = html; h._last = html; }
   $('#crosshair').classList.toggle('hot', !!(A.click && A.click[1]));
@@ -815,6 +975,7 @@ function renderHint() {
 // ============================================================ sit (play / watch)
 let sit = null;
 function enterSit(tv, kind) {
+  if (held && (held === tv || held.kind === 'pad')) returnOrDrop(held);
   const scr = tv.m.screen;
   const center = scr.getWorldPosition(new THREE.Vector3());
   const nrm = new THREE.Vector3(0, 0, 1).applyQuaternion(scr.getWorldQuaternion(new THREE.Quaternion()));
@@ -824,19 +985,19 @@ function enterSit(tv, kind) {
   const to = center.clone().addScaledVector(nrm, dist);
   const look = new THREE.Matrix4().lookAt(to, center, new THREE.Vector3(0, 1, 0));
   const q = new THREE.Quaternion().setFromRotationMatrix(look);
-  const con = consolesFor(tv).find((c) => c.on);
+  const con = tv.kind === 'console' ? tv : onConsole(tv);
   sit = { tv, kind, console: kind === 'play' ? con : null, from: camera.position.clone(), fromQ: camera.quaternion.clone(), to, toQ: q, t: 0 };
   controls.unlock();
-  if (kind === 'play' && con?.emu) { con.emu.setActive(true); }
+  if (kind === 'play' && con?.emu) { con.emu.setGamepad(true); con.emu.setActive(true); }
   if (kind === 'play' && con?.native) toast('Click the RetroArch window to control the game. Press Esc here to stand up.');
   const hud = $('#sit-hud'); hud.hidden = false;
   hud.textContent = kind === 'play'
-    ? `Playing ${con?.cart?.game.name || ''} · keyboard or gamepad · Esc / F1 / Select+Start to stand up`
+    ? `Playing ${con?.cart?.game.name || ''} · keyboard or gamepad · F2 save state · F4 load · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
   if (!sit) return;
-  if (sit.console?.emu) sit.console.emu.setActive(false);
+  if (sit.console?.emu) { sit.console.emu.setActive(false); sit.console.emu.setGamepad(false); }
   sit.back = true; sit.t = 0;
   [sit.to, sit.from] = [sit.from, sit.to]; [sit.toQ, sit.fromQ] = [sit.fromQ, sit.toQ];
   $('#sit-hud').hidden = true;
@@ -858,6 +1019,15 @@ let crouch = false;
 addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) { if (e.code === 'Escape') e.target.blur(); return; }
   if (e.code === 'Tab') { e.preventDefault(); toggleMenu(); return; }
+  const pc = controls.isLocked ? playingWith() : null;
+  if (pc) {
+    if (e.code === 'F2') { e.preventDefault(); pc.emu.saveState(); return; }
+    if (e.code === 'F4') { e.preventDefault(); pc.emu.loadState(); return; }
+    if (e.code === 'KeyF') { if (held.kind === 'pad') returnOrDrop(held); else { const h = held; returnOrDrop(h); } return; }
+    if (e.code === 'KeyE' && held.kind === 'console') { powerConsole(held, false); return; }
+    const k = padKey(pc, e.code);
+    if (k) { e.preventDefault(); if (!e.repeat) { pc.emu.input(k[0], k[1]); padDown.set(e.code, [pc.emu, k[0]]); } return; }
+  }
   if (sit) {
     if (e.code === 'Escape') { exitSit(); return; }
     if (sit.kind === 'watch') {
@@ -888,7 +1058,7 @@ addEventListener('keydown', (e) => {
     if (e.code === 'BracketLeft') cycleChannel(target.item, -1);
   }
 });
-addEventListener('keyup', (e) => { keys[e.code] = false; });
+addEventListener('keyup', (e) => { keys[e.code] = false; const d = padDown.get(e.code); if (d) { d[0].input(d[1], 0); padDown.delete(e.code); } });
 addEventListener('wheel', (e) => { if (held && controls.isLocked) heldRot += Math.sign(e.deltaY) * 0.2; }, { passive: true });
 renderer.domElement.addEventListener('mousedown', (e) => {
   userInteracted = true;
@@ -907,6 +1077,7 @@ $('#enter').addEventListener('click', () => { userInteracted = true; controls.lo
 const vel = new THREE.Vector3();
 function move(dt) {
   if (!controls.isLocked || sit) return;
+  if (playingWith()) { vel.set(0, 0, 0); return; }
   const speed = keys.ShiftLeft || keys.ShiftRight ? 4.2 : 2.2;
   const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
   vel.lerp(new THREE.Vector3(r, 0, f).normalize().multiplyScalar(speed), Math.min(1, dt * 10));
@@ -926,7 +1097,8 @@ function serialize() {
     const g = it.group;
     if (!it.inConsole && !it.onTurntable && g.parent === scene) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
     if (it.kind === 'tv') { o.model = it.model; o.source = it.source; o.filter = it.filter; o.sourceName = it.source.startsWith('ch:') ? channels[+it.source.slice(3)]?.name : it.source.startsWith('show:') ? shows[+it.source.slice(5)]?.name : null; }
-    if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; }
+    if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; }
+    if (it.kind === 'plug' && it.console.plug) continue;
     if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = it.hasRecord; }
     if (it.kind === 'record') { o.rec = it.rec; o.onTurntable = !!it.onTurntable; }
     if (it.kind === 'cart' && !o.pos && !it.inConsole) continue;
@@ -959,6 +1131,7 @@ const DEFAULT_TVS = [
 const CONSOLE_SPOTS = [[-1.35, 0.5, -2.78, 0], [-0.2, 0.5, -2.75, 0], [1.15, 0.5, -2.85, 0], [-3.32, 0, -0.85, Math.PI / 2], [-3.42, 0.55, 0.58, Math.PI / 2], [-2.859, 0.6, 2.659, Math.PI * 0.75]];
 
 async function buildWorld() {
+  scene.updateMatrixWorld(true); // furniture positions, for placing controllers and plugs
   const state = await loadState();
   const saved = new Map((state?.items || []).map((o) => [o.key, o]));
 
@@ -984,12 +1157,18 @@ async function buildWorld() {
   if (!sysOrder.length) sysOrder.push('nes', 'snes', 'genesis');
   const extraSpots = [];
   for (let i = 0; i < 10; i++) extraSpots.push([-1.6 + (i % 5) * 0.4, 0.42, 0.45 + Math.floor(i / 5) * 0.2, 0]);
-  sysOrder.forEach((system, i) => {
-    const spot = CONSOLE_SPOTS[i] || extraSpots[i - CONSOLE_SPOTS.length];
-    if (!spot) return;
+  const kindOf = (s) => HW.HARDWARE[s]?.kind || 'console';
+  let ci = 0, hi = 0, ai = 0;
+  for (const system of sysOrder) {
+    const kind = kindOf(system);
+    const spot = kind === 'handheld' ? extraSpots[hi++] : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : CONSOLE_SPOTS[ci++] || extraSpots[5 + hi++];
+    if (kind === 'cabinet') ai++;
+    if (!spot) continue;
     const con = createConsole(system, `console:${system}:default`);
-    at(con.group, spot[0] + (CONSOLE_SPOTS[i] ? 0 : 0), spot[1], spot[2], spot[3]);
-  });
+    at(con.group, spot[0], spot[1], spot[2], spot[3]);
+    con.group.updateMatrixWorld(true);
+    if (con.plugItem) { dropPlug(con); homePads(con, true); }
+  }
 
   // apply saved state
   if (state) {
@@ -997,12 +1176,13 @@ async function buildWorld() {
       let it = items.find((x) => x.key === o.key);
       if (!it) {
         if (o.kind === 'tv') it = createTV(o.model, o.key);
-        else if (o.kind === 'console') it = createConsole(o.system, o.key);
+        else if (o.kind === 'console') { it = createConsole(o.system, o.key); it.group.position.fromArray(o.pos || [0, 0, 0]); it.group.updateMatrixWorld(true); if (it.plugItem) { dropPlug(it); homePads(it, true); } }
         else if (o.kind === 'sleeve') { it = await createSleeve(o.rec, o.key); it.hasRecord = o.hasRecord; }
         else if (o.kind === 'record') it = createRecord(o.rec);
         else continue;
       }
-      if (o.pos) { it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true; }
+      if (o.pos) { it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true; it.group.updateMatrixWorld(true); }
+      if (it.kind === 'pad') it.placed = true;
       if (it.kind === 'tv' && o.source) { it._savedSource = o.source; it._savedName = o.sourceName; if (o.filter) { it.filter = o.filter; applyTVFilter(it); } }
       if (it.kind === 'record' && o.onTurntable) putOnTurntable(it);
     }
@@ -1016,15 +1196,24 @@ async function buildWorld() {
     const cart = games.find((g) => g.system === con.system && !g.inConsole && !saved.has(g.key));
     if (cart) insertCart(con, cart);
   }
-  items.filter((i) => i.kind === 'console').forEach(linkConsole);
+  // cables: restore saved plugs, plug default consoles into the nearest free input
+  for (const con of items.filter((i) => i.kind === 'console' && i.plugItem)) {
+    const o = saved.get(con.key);
+    if (o && o.plug) { const tv = tvs.find((x) => x.key === o.plug.tv); if (tv && tv.inputs[o.plug.input] === null) plugIn(con, tv, o.plug.input); else autoPlug(con); }
+    else if (!o || o.plug === undefined) autoPlug(con);
+    if (o) { homePads(con); if (!con.plug && !saved.has(con.plugItem.key)) dropPlug(con); }
+  }
   for (const tv of tvs) {
     let src = tv._savedSource;
     if (src && tv._savedName) {
       if (src.startsWith('ch:')) { const i = channels.findIndex((c) => c.name === tv._savedName); src = i >= 0 ? 'ch:' + i : null; }
       else if (src.startsWith('show:')) { const i = shows.findIndex((c) => c.name === tv._savedName); src = i >= 0 ? 'show:' + i : null; }
     }
+    if (src === 'av') src = SOURCE_AV;
+    if (isAV(src) && avIdx(src) >= tv.inputs.length) src = SOURCE_AV;
     const hasConsole = consolesFor(tv).some((c) => c.cart);
-    if (src && src !== SOURCE_CAPTURE && (src === SOURCE_OFF || src === SOURCE_AV || src.startsWith('ch:') || src.startsWith('show:'))) setTVSource(tv, src, { force: true });
+    if (!src && hasConsole) src = 'av:' + tv.inputs.findIndex((c) => c && c.cart);
+    if (src && src !== SOURCE_CAPTURE && (src === SOURCE_OFF || isAV(src) || src.startsWith('ch:') || src.startsWith('show:'))) setTVSource(tv, src, { force: true });
     else if (!hasConsole && channels.length) setTVSource(tv, 'ch:' + (tvs.indexOf(tv) % channels.length), { force: true });
     else setTVSource(tv, SOURCE_AV, { force: true });
   }
@@ -1094,10 +1283,11 @@ function renderLibrary() {
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
 function quickPlay(cart) {
-  let con = items.find((i) => i.kind === 'console' && consoleAccepts(i.system, cart.system) && i.linkedTV);
+  const ok = (i) => i.kind === 'console' && consoleAccepts(i.system, cart.system);
+  let con = items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
   if (!con) {
     con = createConsole(cart.system);
-    const p = camera.position.clone().add(new THREE.Vector3(0, 0, -0.8).applyQuaternion(camera.quaternion)); p.y = 0;
+    const p = camera.position.clone().add(new THREE.Vector3(0, 0, -0.8).applyQuaternion(camera.quaternion)); p.y = groundAt(p);
     placeAt(con, p, yaw());
   }
   if (cart.inConsole && cart.inConsole !== con) ejectCart(cart.inConsole, false);
@@ -1105,22 +1295,26 @@ function quickPlay(cart) {
   cart.group.visible = true; loadLabel(cart);
   if (con.cart !== cart) { if (con.on) powerConsole(con, false); insertCart(con, cart); }
   $('#menu').hidden = true;
-  const go = () => { if (con.linkedTV) enterSit(con.linkedTV, 'play'); };
+  const go = () => {
+    if (con.m.kind === 'handheld' || con.m.kind === 'cabinet') enterSit(con, 'play');
+    else if (con.plug) enterSit(con.plug.tv, 'play');
+    else toast(`${con.m.name} is on, but its AV cable isn't plugged into a TV.`);
+  };
   if (!con.on) powerConsole(con, true).then(go); else go();
 }
 
 function watchTarget() { return lastTV || tvs.reduce((b, t) => (!b || t.group.position.distanceTo(camera.position) < b.group.position.distanceTo(camera.position) ? t : b), null); }
-function sitAt(tv) { $('#menu').hidden = true; const con = consolesFor(tv).find((c) => c.on); enterSit(tv, tv.source === SOURCE_AV && con ? 'play' : 'watch'); }
+function sitAt(tv) { $('#menu').hidden = true; const con = onConsole(tv); enterSit(tv, con ? 'play' : 'watch'); }
 
 function renderTVs() {
   const filt = (tv) => `<select data-filter="${tvs.indexOf(tv)}"><option value="default" ${tv.filter === 'default' ? 'selected' : ''}>Look: room default</option>${Object.entries(M.TV_FILTERS).map(([k, f]) => `<option value="${k}" ${tv.filter === k ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>`;
   $('#tv-list').innerHTML = tvs.map((tv, i) => {
-    const opts = [...tvSources(), ...shows.map((s, k) => 'show:' + k)].map((s) => `<option value="${s}" ${s === tv.source ? 'selected' : ''}>${esc(sourceLabel(s))}</option>`).join('');
+    const opts = [...tvSources(tv), ...shows.map((s, k) => 'show:' + k)].map((s) => `<option value="${s}" ${s === tv.source ? 'selected' : ''}>${esc(sourceLabel(s))}</option>`).join('');
     const sh = tv.source.startsWith('show:') ? shows[+tv.source.slice(5)] : null;
     const eps = sh && sh.items.length ? `<select data-ep="${i}">${sh.items.map((it, k) => `<option value="${k}" ${k === tv.epIdx ? 'selected' : ''}>${esc(it.title)}</option>`).join('')}</select>` : '';
-    const cons = consolesFor(tv).map((c) => `${c.m.name}${c.cart ? ' (' + c.cart.game.name + ')' : ''}${c.on ? ' · ON' : ''}`).join(', ') || 'no console nearby';
-    const now = tv.nowPlaying && tv.source !== SOURCE_AV && tv.source !== SOURCE_OFF ? ` · now: ${esc(tv.nowPlaying)}` : '';
-    return `<div class="tvrow"><div class="top"><b>${esc(tv.m.name)}</b><select data-src="${i}">${opts}</select>${filt(tv)}<button data-watch="${i}">Sit here</button></div>${eps}<div class="meta">AV: ${esc(cons)}${now}</div></div>`;
+    const cons = tv.inputs.map((c, k) => `AV${k + 1}: ${c ? c.m.name + (c.cart ? ' (' + c.cart.game.name + ')' : '') + (c.on ? ' · ON' : '') : 'empty'}`).join(' · ');
+    const now = tv.nowPlaying && !isAV(tv.source) && tv.source !== SOURCE_OFF ? ` · now: ${esc(tv.nowPlaying)}` : '';
+    return `<div class="tvrow"><div class="top"><b>${esc(tv.m.name)}</b><select data-src="${i}">${opts}</select>${filt(tv)}<button data-watch="${i}">Sit here</button></div>${eps}<div class="meta">${esc(cons)}${now}</div></div>`;
   }).join('');
   $('#tv-list').querySelectorAll('[data-src]').forEach((s) => s.onchange = () => { setTVSource(tvs[+s.dataset.src], s.value); setTimeout(renderTVs, 50); });
   $('#tv-list').querySelectorAll('[data-filter]').forEach((s) => s.onchange = () => { const tv = tvs[+s.dataset.filter]; tv.filter = s.value; applyTVFilter(tv); markDirty(); });
@@ -1204,11 +1398,11 @@ function bindQuickSettings(root) {
 function renderQuick() { const el = $('#quick'); if (!el) return; el.innerHTML = quickSettingsHTML(); bindQuickSettings(el); }
 
 function renderSpawn() {
-  const tvBtns = Object.entries(M.TV_MODELS).map(([k, v]) => `<button data-tv="${k}">📺 ${esc(v.name)}</button>`).join('');
-  const conBtns = Object.entries(SYSTEMS).map(([k, v]) => `<button data-con="${k}">🎮 ${esc(v.label)} <span class="meta">(${esc(M.CONSOLE_MODELS[v.console].name)})</span></button>`).join('');
+  const tvBtns = Object.entries(M.TV_MODELS).map(([k, v]) => `<button data-tv="${k}">📺 ${esc(HW.nameFor('tvs', k, v.name))}</button>`).join('');
+  const conBtns = Object.entries(SYSTEMS).map(([k, v]) => `<button data-con="${k}">${{ handheld: '🕹', cabinet: '👾' }[HW.HARDWARE[k]?.kind] || '🎮'} ${esc(HW.nameFor('consoles', k, v.label))}</button>`).join('');
   $('#spawn-list').innerHTML = `<h3>TVs</h3>${tvBtns}<h3>Consoles</h3>${conBtns}<h3>Room</h3><button id="reset-room">Reset room layout</button>`;
   $('#spawn-list').querySelectorAll('[data-tv]').forEach((b) => b.onclick = () => { const tv = createTV(b.dataset.tv); setTVSource(tv, channels.length ? 'ch:0' : SOURCE_AV, { force: true }); hold(tv); toggleMenu(false); toast('Click a floor or table to place the TV.'); });
-  $('#spawn-list').querySelectorAll('[data-con]').forEach((b) => b.onclick = () => { const c = createConsole(b.dataset.con); hold(c); toggleMenu(false); toast('Place it near a TV. It connects to the closest one.'); });
+  $('#spawn-list').querySelectorAll('[data-con]').forEach((b) => b.onclick = () => { const c = createConsole(b.dataset.con); hold(c); toggleMenu(false); toast('Place it near a TV: its AV cable plugs into the nearest free input. Grab the plug to move it.'); });
   $('#reset-room').onclick = async () => { if (!confirm('Reset every object to its default position?')) return; localStorage.removeItem('retroden.room'); if (helper.ok) await helper.post('/api/state', {}); location.reload(); };
 }
 
@@ -1267,6 +1461,7 @@ function renderSettings() {
     <label>TV folder (each subfolder is a channel)<input id="s-tv" value="${esc(c.tvDir || '')}"></label>
     <label>Custom folder (Labels/&lt;System&gt;/&lt;rom&gt;.png, Posters/, Misc/wallpaper.png, floor.png)<input id="s-custom" value="${esc(c.customDir || '')}"></label>
     <button class="pri" id="s-save">Save folders &amp; reload</button>
+    <h3>Model packages</h3><div id="pkgs"></div>
     <h3>Screens &amp; sound</h3><div id="quick2"></div>
     <h3>Emulation</h3>
     <label><span><input type="checkbox" id="s-autocache" ${settings.autoCacheRoms ? 'checked' : ''}> Keep games under 128 MB in browser storage after the first play, so they load instantly next time</span></label>
@@ -1282,6 +1477,7 @@ function renderSettings() {
   </div>`;
   $('#s-mode').value = settings.emuMode;
   $('#quick2').innerHTML = quickSettingsHTML(); bindQuickSettings($('#quick2'));
+  renderPackages();
   $('#s-autocache').onchange = (e) => { settings.autoCacheRoms = e.target.checked; saveSettings(); };
   $('#s-mode').onchange = (e) => { settings.emuMode = e.target.value; saveSettings(); updateChips(); };
   $('#s-spid').onchange = (e) => SP.setClientId(e.target.value);
@@ -1293,6 +1489,92 @@ function renderSettings() {
     try { await helper.post('/api/config', { gamesDir: $('#s-games').value, tvDir: $('#s-tv').value, customDir: $('#s-custom').value }); } catch {}
     location.reload();
   };
+}
+
+// ============================================================ local model packages
+// Your own models + names, applied on this machine only. Two places they can live:
+//  1. Drive/Mac folder via the helper: RetroDen/Packages/<name>/package.json
+//  2. Imported into this browser (folder or .zip), kept in browser storage
+const PKGCACHE = 'retroden-packages-v1';
+const pkgUrl = (id, path) => `https://retroden.invalid/pkg/${encodeURIComponent(id)}/${path.split('/').map(encodeURIComponent).join('/')}`;
+let packageSources = [], helperPkgDir = '';
+async function loadPackages() {
+  const sources = [];
+  if (helper.ok && (helper.status.features || []).includes('packages')) {
+    const r = await helper.get('/api/packages').catch(() => ({ packages: [] }));
+    helperPkgDir = r.dir || '';
+    for (const p of r.packages) {
+      if (p.error) { toast(`Package “${p.folder}”: ${p.error}`, true, 6000); continue; }
+      sources.push({ id: 'drive:' + p.folder, where: 'Packages folder', json: p.json, resolve: async (path) => helper.file('packages', p.folder + '/' + path) });
+    }
+  }
+  const local = JSON.parse(localStorage.getItem('retroden.packages') || '[]');
+  if (local.length) {
+    const cache = await caches.open(PKGCACHE);
+    for (const id of local) {
+      const r = await cache.match(pkgUrl(id, 'package.json')); if (!r) continue;
+      let json; try { json = await r.json(); } catch { toast(`Package “${id}”: package.json is not valid JSON`, true); continue; }
+      sources.push({ id: 'local:' + id, where: 'this browser', json, resolve: async (path) => { const m = await cache.match(pkgUrl(id, path)); if (!m) throw new Error('file not in package'); return URL.createObjectURL(await m.blob()); } });
+    }
+  }
+  const order = settings.packageOrder || [];
+  sources.sort((a, b) => (order.indexOf(a.id) + 1 || 999) - (order.indexOf(b.id) + 1 || 999));
+  packageSources = sources;
+  const off = settings.packagesOff || [];
+  await HW.applyPackages(sources.filter((s) => !off.includes(s.id)));
+  for (const [id, label] of Object.entries(HW.PKG.names.systems || {})) if (SYSTEMS[id]) SYSTEMS[id].label = label;
+  for (const [id, e] of Object.entries(HW.PKG.systems)) if (SYSTEMS[id]) for (const k of ['label', 'cartColor', 'cart', 'media']) if (e[k] !== undefined) SYSTEMS[id][k] = e[k];
+  for (const err of HW.PKG.errors) toast('Package: ' + err, true, 8000);
+}
+async function importPackageFiles(files) { // files: [{ name: 'path/in/package', data: Uint8Array|Blob }]
+  let list = files.filter((f) => !/(^|\/)(\.|__MACOSX)/.test(f.name));
+  const pj = list.filter((f) => f.name.split('/').pop() === 'package.json').sort((a, b) => a.name.length - b.name.length)[0];
+  if (!pj) return toast('No package.json found in that package.', true);
+  const prefix = pj.name.slice(0, pj.name.length - 'package.json'.length);
+  list = list.filter((f) => f.name.startsWith(prefix)).map((f) => ({ ...f, name: f.name.slice(prefix.length) }));
+  let json; try { json = JSON.parse(await new Blob([pj.data]).text()); } catch (e) { return toast('package.json is not valid JSON: ' + e.message, true, 8000); }
+  const id = (json.id || json.name || prefix.replace(/\/$/, '') || 'package').toString().replace(/[^\w .-]/g, '').trim().slice(0, 60) || 'package';
+  const cache = await caches.open(PKGCACHE);
+  for (const k of await cache.keys()) if (k.url.startsWith(pkgUrl(id, ''))) await cache.delete(k);
+  let bytes = 0;
+  for (const f of list) { const b = f.data instanceof Blob ? f.data : new Blob([f.data]); bytes += b.size; await cache.put(pkgUrl(id, f.name), new Response(b)); }
+  const local = JSON.parse(localStorage.getItem('retroden.packages') || '[]');
+  if (!local.includes(id)) local.push(id);
+  localStorage.setItem('retroden.packages', JSON.stringify(local));
+  toast(`Imported “${json.name || id}” (${list.length} files, ${(bytes / 1e6).toFixed(1)} MB). Reloading to apply…`, false, 4000);
+  setTimeout(() => location.reload(), 1200);
+}
+function renderPackages() {
+  const el = $('#pkgs'); if (!el) return;
+  const off = settings.packagesOff || [];
+  const rows = packageSources.map((p, i) => `<div class="item"><div class="grow"><div class="name">${esc(p.json.name || p.id)} ${p.json.version ? `<span class="meta">v${esc(p.json.version)}</span>` : ''}</div><div class="meta">${esc(p.where)}${p.json.author ? ' · ' + esc(p.json.author) : ''} · ${['hardware', 'controllers', 'tvs', 'media'].map((k) => Object.values(p.json[k] || {}).filter((e) => e && e.model).length + ' ' + k).join(', ')}</div></div>
+    ${i ? `<button data-up="${i}" title="Apply later (wins over packages above)">↑</button>` : ''}
+    <label class="row" style="gap:4px"><input type="checkbox" data-on="${esc(p.id)}" ${off.includes(p.id) ? '' : 'checked'}> on</label>
+    ${p.id.startsWith('local:') ? `<button data-rm="${esc(p.id)}">Remove</button>` : ''}</div>`).join('');
+  el.innerHTML = `<p class="meta">Swap any console, handheld, controller, TV or cartridge for your own <b>.glb</b> model, and rename anything, with a <b>package.json</b>. Packages stay on this machine. Nothing is uploaded or published. Packages lower in the list win.</p>
+    <div class="list">${rows || '<p class="meta">No packages yet.</p>'}</div>
+    <div class="row" style="margin-top:8px">
+      <button id="pk-folder">Import package folder…</button><button id="pk-zip">Import .zip…</button><button id="pk-template">Download template package.json</button><button class="pri" id="pk-reload">Reload to apply changes</button>
+    </div>
+    <p class="meta">${helper.ok ? `Or keep packages in <b>${esc(helperPkgDir || 'RetroDen/Packages')}</b> (one folder per package). The helper reads them straight from disk.` : 'With the helper running you can also keep packages in your RetroDen/Packages folder.'} How to build one: PACKAGES.md in the RetroDen repo.</p>
+    <input type="file" id="pk-folder-in" webkitdirectory hidden><input type="file" id="pk-zip-in" accept=".zip" hidden>`;
+  el.querySelectorAll('[data-on]').forEach((c) => c.onchange = () => { const id = c.dataset.on; settings.packagesOff = c.checked ? off.filter((x) => x !== id) : [...off, id]; saveSettings(); });
+  el.querySelectorAll('[data-up]').forEach((b) => b.onclick = () => { const i = +b.dataset.up; const ids = packageSources.map((p) => p.id); [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]]; settings.packageOrder = ids; saveSettings(); packageSources.sort((a, c) => ids.indexOf(a.id) - ids.indexOf(c.id)); renderPackages(); });
+  el.querySelectorAll('[data-rm]').forEach((b) => b.onclick = async () => {
+    const id = b.dataset.rm.slice(6); if (!confirm(`Remove package “${id}” from this browser?`)) return;
+    const cache = await caches.open(PKGCACHE); for (const k of await cache.keys()) if (k.url.startsWith(pkgUrl(id, ''))) await cache.delete(k);
+    localStorage.setItem('retroden.packages', JSON.stringify(JSON.parse(localStorage.getItem('retroden.packages') || '[]').filter((x) => x !== id)));
+    location.reload();
+  });
+  $('#pk-folder').onclick = () => $('#pk-folder-in').click();
+  $('#pk-zip').onclick = () => $('#pk-zip-in').click();
+  $('#pk-folder-in').onchange = (e) => importPackageFiles([...e.target.files].map((f) => ({ name: f.webkitRelativePath || f.name, data: f })));
+  $('#pk-zip-in').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { importPackageFiles(await HW.unzip(await f.arrayBuffer())); } catch (err) { toast('Could not read the zip: ' + err.message, true); } };
+  $('#pk-template').onclick = () => {
+    const blob = new Blob([JSON.stringify(HW.packageTemplate(SYSTEMS, M.TV_MODELS), null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'package.json'; a.click();
+  };
+  $('#pk-reload').onclick = () => location.reload();
 }
 
 const REPO = 'satanicgoomba-cloud/retroden';
@@ -1317,10 +1599,11 @@ function frame() {
   move(dt); updateSit(dt);
   if (controls.isLocked && !sit) target = pick(); else target = null;
   if (held) {
-    const base = held.kind === 'record' ? 1.1 : 0.12;
+    const base = held.kind === 'record' ? 1.1 : held.kind === 'console' && held.m.kind === 'handheld' ? -0.15 : 0.12;
     held.group.rotation.set(base, heldRot, 0);
   }
   for (const tv of tvs) updateTV(tv, now, camera.position);
+  updateHardware(now);
   updateTurntable(dt);
   renderHint();
   // lazy cartridge labels near the player
@@ -1363,6 +1646,7 @@ function frame() {
     w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
   }
   buildChannels(driveChannelData, driveShowData);
+  try { await loadPackages(); } catch (e) { toast('Packages failed to load: ' + e.message, true, 8000); }
   await buildRoom();
   await buildWorld();
   renderQuick();
@@ -1376,5 +1660,5 @@ function frame() {
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
   frame();
-  if (location.hash === '#debug') window.RD = { channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
 })();
