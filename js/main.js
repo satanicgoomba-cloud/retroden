@@ -80,24 +80,42 @@ const loadTex = (url) => new Promise((res) => texLoader.load(url, (t) => { t.col
 const loadImg = (url) => new Promise((res) => { const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => res(i); i.onerror = () => res(null); i.src = url; });
 
 let room, turntable, nowPlayingSpot, bookcases = [];
+// Room styles come from packages ("rooms"); settings.roomStyle is '<package id>:<room key>', '' = Classic.
+const HIDEABLE = ['couch', 'lamp', 'rug', 'posters', 'coffeeTable'];
+let hiddenTops = [];
+const activeRoomStyle = () => (settings.roomStyle && HW.PKG.rooms.find((r) => r.id === settings.roomStyle)) || null;
 async function buildRoom() {
   const custom = {};
   for (const f of customAssets.misc) {
     const n = f.split('/').pop().replace(/\.[^.]+$/, '').toLowerCase();
     if (n === 'wallpaper' || n === 'floor') custom[n] = await loadTex(helper.file('custom', f));
   }
-  room = M.makeRoom(custom);
+  const style = activeRoomStyle();
+  const hide = new Set((style?.hide || []).filter((k) => HIDEABLE.includes(k)));
+  let rs = null;
+  if (style) {
+    rs = { ...style, hide: [...hide] };
+    await Promise.all(['floor', 'wall', 'wainscot', 'ceiling', 'baseboard', 'rug'].map(async (k) => {
+      const o = style[k]; if (!o?._url) return;
+      const map = await loadTex(o._url);
+      if (!map) toast(`Room style: couldn't load ${o.texture}`, true, 6000);
+      rs[k] = { ...o, map };
+    }));
+  }
+  room = M.makeRoom(custom, rs);
   scene.add(room.group);
   room.group.traverse((o) => { if (o.name === 'floor') surfaces.push(o); });
 
   // TV wall stand (north)
   addStatic(at(M.makeLowStand(3.7, 0.5, 0.85), 0, 0, -3.07));
-  addStatic(at(M.makeCouch(), 0, 0, 1.75));
-  addStatic(at(M.makeTable(1.1, 0.42, 0.55, 'coffee', '#4a2e18'), 0, 0, 0.55));
+  // where hidden furniture would have been: things saved on top of it get put down on whatever is there now
+  hiddenTops = [hide.has('couch') && [-1.15, 1.15, 1.25, 2.25], hide.has('coffeeTable') && [-0.6, 0.6, 0.22, 0.88]].filter(Boolean);
+  if (!hide.has('couch')) addStatic(at(M.makeCouch(), 0, 0, 1.75));
+  if (!hide.has('coffeeTable')) addStatic(at(M.makeTable(1.1, 0.42, 0.55, 'coffee', '#4a2e18'), 0, 0, 0.55));
   addStatic(at(M.makeTable(0.8, 0.55, 0.55, 'side', '#5b3a1e'), -3.4, 0, 0.35, Math.PI / 2));
   addStatic(at(M.makeTable(0.9, 0.6, 0.75, 'corner', '#3b2717'), -3.05, 0, 2.85, Math.PI * 0.75));
   const cred = addStatic(at(M.makeLowStand(1.6, 0.62, 0.5), 1.7, 0, 3.22, Math.PI));
-  const lamp = M.makeLamp(); at(lamp, -1.4, 0, 2.6); scene.add(lamp);
+  if (!hide.has('lamp')) { const lamp = M.makeLamp(); at(lamp, -1.4, 0, 2.6); scene.add(lamp); }
 
   // bookcases (east wall) for your game library
   for (let i = 0; i < 4; i++) {
@@ -109,7 +127,7 @@ async function buildRoom() {
   const posterTexs = [];
   for (const p of customAssets.posters.slice(0, 7)) { const t = await loadTex(helper.file('custom', p)); if (t) posterTexs.push(t); }
   const spots = [[-1.6, 1.85, -3.49, 0], [1.6, 1.9, -3.49, 0], [-3.99, 1.7, -2.2, Math.PI / 2], [-3.99, 1.75, 1.4, Math.PI / 2], [0.6, 1.7, 3.49, Math.PI], [2.9, 1.75, 3.49, Math.PI], [0, 2.05, -3.49, 0]];
-  spots.forEach(([x, y, z, r], i) => {
+  if (!hide.has('posters')) spots.forEach(([x, y, z, r], i) => {
     const t = posterTexs[i] || M.posterTex(i);
     const ar = t.image ? t.image.width / t.image.height : 400 / 560;
     const h = 0.7, w = h * ar;
@@ -124,6 +142,38 @@ async function buildRoom() {
   for (const x of [0.6, 2.8]) { const sp = M.makeSpeaker(); sp.scale.setScalar(2.2); addStatic(at(sp, x, 0, 3.2, Math.PI)); }
   nowPlayingSpot = { pos: new THREE.Vector3(2.12, 0.62, 3.37), rotY: Math.PI };
   const stand = M.box(0.32, 0.015, 0.06, M.mat(0x222222), 0, 0, 0); at(stand, 2.12, 0.627, 3.33, 0); scene.add(stand);
+  if (style) await buildRoomStyle(style);
+}
+// Package room style extras: decor models, posters and the fill-light tint.
+async function buildRoomStyle(style) {
+  const deg = THREE.MathUtils.degToRad;
+  await HW.preloadDecor(style);
+  for (const err of HW.PKG.errors.filter((e) => e.startsWith('rooms: '))) toast('Room style: ' + err.slice(7), true, 6000);
+  for (const d of style.decor || []) {
+    const g = HW.instanceDecor(d); if (!g) continue;
+    const root = g.children[0];
+    const s0 = new THREE.Box3().setFromObject(g).getSize(new THREE.Vector3());
+    const k = d.height ? d.height / s0.y : d.width ? d.width / s0.x : d.length ? d.length / Math.max(s0.x, s0.z) : null;
+    if (k && isFinite(k)) root.scale.multiplyScalar(k);
+    else if (Array.isArray(d.scale)) root.scale.multiply(new THREE.Vector3().fromArray(d.scale));
+    else if (d.scale) root.scale.multiplyScalar(d.scale);
+    const bb = new THREE.Box3().setFromObject(g), c = bb.getCenter(new THREE.Vector3());
+    root.position.x -= c.x; root.position.z -= c.z; root.position.y -= bb.min.y; // bottom centre at the origin
+    const [x = 0, y = 0, z = 0] = d.position || [];
+    at(g, x, y, z, deg(+d.rotation || 0));
+    if (d.light) {
+      const L = d.light, l = new THREE.PointLight(L.color || 0xffffff, L.intensity ?? 1, L.distance ?? 3, L.decay ?? 1.6);
+      l.castShadow = false; l.position.set(0, L.y ?? (bb.max.y - bb.min.y) * 0.6, 0); g.add(l);
+    }
+    if (d.surface) addStatic(g); else scene.add(g);
+  }
+  for (const p of style.posters || []) {
+    const t = await loadTex(p._url); if (!t) { toast(`Room style: couldn't load ${p.image}`, true, 6000); continue; }
+    const h = p.height || 0.7, w = p.width || h * (t.image ? t.image.width / t.image.height : 400 / 560);
+    const [x = 0, y = 1.6, z = 0] = p.position || [];
+    scene.add(at(M.makePoster(t, w, h), x, y, z, deg(+p.rotation || 0)));
+  }
+  if (style.light) scene.traverse((o) => { if (o.isAmbientLight || o.isHemisphereLight) { if (style.light.color) o.color.set(style.light.color); o.intensity *= style.light.intensity ?? 1; } });
 }
 
 // ============================================================ TVs, Live TV, on-demand shows
@@ -518,8 +568,8 @@ function insertCart(con, cart, animate = false) {
     const disc = cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
     if (con.m.lid && animate) { // lift the lid, drop the disc in, close it
       con.m.lid.target = 1;
-      setTimeout(() => { if (cart.discMesh === disc) con.m.slot.add(disc); con.m.lid.target = 0; }, 450);
-    } else con.m.slot.add(disc);
+      setTimeout(() => { if (cart.discMesh === disc) { con.m.slot.add(disc); con.m.lid.target = 0; } }, 450);
+    } else { con.m.slot.add(disc); if (con.m.lid) con.m.lid.target = 0; }
   } else if (con.m.slotType === 'case') { // the case lies flat on top of the console, cover up, top edge toward the back
     con.m.slot.add(cart.group);
     cart.group.rotation.set(-Math.PI / 2, 0, 0);
@@ -569,8 +619,10 @@ async function powerConsole(con, on) {
       if (!g.file || !helper.ok) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
       if (!r.ok) { toast(r.error || 'Could not launch RetroArch', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
+      con.nativeLaunched = r.pid || true;
+      if (!con.on) { helper.post('/api/stop-native', { pid: r.pid }).catch(() => {}); con.nativeLaunched = false; return; } // switched off (case picked up) while it was starting
       toast(`${r.core ? 'RetroArch (' + r.core + ')' : 'Emulator'} started. Choose its window to show it on the screen.`, false, 7000);
-      try { con.native = await captureWindowTexture(); } catch { toast('No window selected. The game is still running in its own window.', true); }
+      try { const nat = await captureWindowTexture(); if (con.on) con.native = nat; else nat.stop(); } catch { toast('No window selected. The game is still running in its own window.', true); }
     } else {
       const romUrl = await romSource(g);
       if (!con.on) return;
@@ -586,7 +638,8 @@ async function powerConsole(con, on) {
     if (sit && sit.console === con) exitSit();
     const e = con.emu; con.emu = null;
     if (e) e.flush().then(() => e.destroy()); // write in-game saves first
-    if (con.native) { con.native.stop(); con.native = null; helper.post('/api/stop-native', {}).catch(() => {}); }
+    if (con.native) { con.native.stop(); con.native = null; }
+    if (con.nativeLaunched) { const pid = con.nativeLaunched; con.nativeLaunched = false; await helper.post('/api/stop-native', { pid: pid === true ? undefined : pid }).catch(() => {}); } // only stops this console's game // even if no window was captured
   }
   markDirty();
 }
@@ -962,7 +1015,7 @@ function actionsFor(t) {
       const con = it.kind === 'console' ? it : it.inConsole;
       // a console with a "case" slot loads the game as soon as the case is set on top of it
       if (consoleAccepts(con.system, held.system)) A.click = con.m.slotType === 'case'
-        ? [`Set on ${con.m.name} to play`, () => { const c = held; held = null; if (con.on) powerConsole(con, false); insertCart(con, c); powerConsole(con, true); }]
+        ? [`Set on ${con.m.name} to play`, async () => { const c = held; held = null; if (con.on) await powerConsole(con, false); insertCart(con, c); powerConsole(con, true); }]
         : [`Insert into ${con.m.name}`, () => { const c = held; held = null; insertCart(con, c, true); }];
       else A.click = [`Doesn’t fit this console (${SYSTEMS[con.system].label})`, null];
     } else if (held.kind === 'record' && it && (it === turntable || it.onTurntable)) {
@@ -1252,12 +1305,13 @@ async function buildWorld() {
   const extraSpots = [];
   for (let i = 0; i < 10; i++) extraSpots.push([-1.6 + (i % 5) * 0.4, 0.42, 0.45 + Math.floor(i / 5) * 0.2, 0]);
   const kindOf = (s) => HW.HARDWARE[s]?.kind || 'console';
-  let ci = 0, hi = 0, ai = 0;
+  let ci = 0, hi = 0, oi = 0, ai = 0;
   const takenPos = (state?.items || []).filter((o) => o.kind === 'console' && o.pos).map((o) => o.pos);
   for (const system of sysOrder) {
     const kind = kindOf(system), fresh = !saved.has(`console:${system}:default`);
-    const pick = (next) => { let s; do s = next(); while (s && fresh && takenPos.some((p) => Math.hypot(p[0] - s[0], p[2] - s[2]) < 0.4)); return s; };
-    const spot = kind === 'handheld' ? pick(() => extraSpots[hi++]) : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + hi++]));
+    // a new console skips spots saved consoles occupy; if every spot is taken it still gets the first one it skipped
+    const pick = (next) => { let s, first; do { s = next(); first = first || s; } while (s && fresh && takenPos.some((p) => Math.hypot(p[0] - s[0], p[2] - s[2]) < 0.4)); return s || first; };
+    const spot = kind === 'handheld' ? pick(() => (hi < 5 ? extraSpots[hi++] : extraSpots[5 + oi++])) : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + oi++]));
     if (kind === 'cabinet') ai++;
     if (!spot) continue;
     const con = createConsole(system, `console:${system}:default`);
@@ -1277,7 +1331,12 @@ async function buildWorld() {
         else if (o.kind === 'record') it = createRecord(o.rec);
         else continue;
       }
-      if (o.pos) { it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true; it.group.updateMatrixWorld(true); }
+      if (o.pos) {
+        it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true;
+        const [px, py, pz] = o.pos;
+        if (py > 0.05 && hiddenTops.some(([x0, x1, z0, z1]) => px > x0 && px < x1 && pz > z0 && pz < z1)) it.group.position.y = groundAt(it.group.position);
+        it.group.updateMatrixWorld(true);
+      }
       if (it.kind === 'pad') it.placed = true;
       if (it.kind === 'tv' && o.source) { it._savedSource = o.source; it._savedName = o.sourceName; if (o.filter) { it.filter = o.filter; applyTVFilter(it); } }
       if (it.kind === 'record' && o.onTurntable) putOnTurntable(it);
@@ -1327,9 +1386,10 @@ addEventListener('drop', (e) => {
     if (!system) { toast(`Don’t know which system “${f.name}” is for.`, true); continue; }
     const g = { name: f.name.replace(/\.[^.]+$/, ''), ext, url: URL.createObjectURL(f), file: null };
     const c = createCart(g, system); addSpine(c); games.push(c);
-    placeAt(c, new THREE.Vector3(0 + (Math.random() - 0.5) * 0.6, 0.42, 0.55), Math.PI);
+    const dp = new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.42, 0.55); dp.y = groundAt(dp);
+    placeAt(c, dp, Math.PI);
     loadLabel(c);
-    toast(`${g.name} added to the coffee table (this session only).`);
+    toast(`${g.name} added to the room, in the middle (this session only).`);
   }
 });
 
@@ -1379,7 +1439,7 @@ function renderLibrary() {
 }
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
-function quickPlay(cart) {
+async function quickPlay(cart) {
   const ok = (i) => i.kind === 'console' && consoleAccepts(i.system, cart.system);
   let con = items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
   if (!con) {
@@ -1390,7 +1450,7 @@ function quickPlay(cart) {
   if (cart.inConsole && cart.inConsole !== con) ejectCart(cart.inConsole, false);
   if (held === cart) held = null;
   cart.group.visible = true; loadLabel(cart);
-  if (con.cart !== cart) { if (con.on) powerConsole(con, false); insertCart(con, cart); }
+  if (con.cart !== cart) { if (con.on) await powerConsole(con, false); insertCart(con, cart); }
   $('#menu').hidden = true;
   const go = () => {
     if (con.m.kind === 'handheld' || con.m.kind === 'cabinet') enterSit(con, 'play');
@@ -1558,6 +1618,9 @@ function renderSettings() {
     <label>TV folder (each subfolder is a channel)<input id="s-tv" value="${esc(c.tvDir || '')}"></label>
     <label>Custom folder (Labels/&lt;System&gt;/&lt;rom&gt;.png, Posters/, Misc/wallpaper.png, floor.png)<input id="s-custom" value="${esc(c.customDir || '')}"></label>
     <button class="pri" id="s-save">Save folders &amp; reload</button>
+    <h3>Room</h3>
+    <label>Room style<select id="s-room">${[['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([v, t]) => `<option value="${esc(v)}" ${v === (activeRoomStyle()?.id || '') ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+    <p class="meta">Room styles come from model packages (a "rooms" section in package.json).</p>
     <h3>Model packages</h3><div id="pkgs"></div>
     <h3>Screens &amp; sound</h3><div id="quick2"></div>
     <h3>Emulation</h3>
@@ -1576,6 +1639,7 @@ function renderSettings() {
   $('#s-mode').value = settings.emuMode;
   $('#quick2').innerHTML = quickSettingsHTML(); bindQuickSettings($('#quick2'));
   renderPackages();
+  $('#s-room').onchange = (e) => { settings.roomStyle = e.target.value; saveSettings(); location.reload(); };
   $('#s-dusty').onchange = (e) => { settings.dustyCarts = e.target.checked; saveSettings(); };
   $('#s-autocache').onchange = (e) => { settings.autoCacheRoms = e.target.checked; saveSettings(); };
   $('#s-mode').onchange = (e) => { settings.emuMode = e.target.value; saveSettings(); updateChips(); };
@@ -1747,7 +1811,8 @@ function frame() {
   }
   buildChannels(driveChannelData, driveShowData);
   try { await loadPackages(); } catch (e) { toast('Packages failed to load: ' + e.message, true, 8000); }
-  await buildRoom();
+  try { await buildRoom(); }
+  catch (e) { if (!settings.roomStyle) throw e; settings.roomStyle = ''; saveSettings(); toast('That room style is broken, back to Classic: ' + e.message, true, 8000); return setTimeout(() => location.reload(), 2500); }
   await buildWorld();
   renderQuick();
   loadAllIA();

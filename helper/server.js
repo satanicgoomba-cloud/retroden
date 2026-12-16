@@ -9,7 +9,7 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -178,8 +178,11 @@ async function library() {
     const files = await walk(sysDir, (n) => !['txt', 'nfo', 'jpg', 'png', 'srm', 'sav', 'state', 'cfg', 'xml', 'dat', 'db'].includes(ext(n)));
     // multi-disc / cue: hide .bin when a .cue references it
     const cues = new Set(files.filter((f) => ext(f) === 'cue').map((f) => f.slice(0, -4)));
+    // Dreamcast .gdi: its track01.bin / track02.raw files sit beside it under their own names
+    const gdiDirs = new Set(files.filter((f) => ext(f) === 'gdi').map((f) => path.dirname(f)));
     const games = files
       .filter((f) => !(ext(f) === 'bin' && [...cues].some((c) => f.startsWith(c))))
+      .filter((f) => !(['bin', 'raw'].includes(ext(f)) && gdiDirs.has(path.dirname(f))))
       .map((f) => ({ name: path.basename(f).replace(/(\.nkit)?\.[^.]+$/i, ''), file: d.name + '/' + f, ext: ext(f) }));
     const labelsDir = path.join(config.customDir, 'Labels', d.name);
     let labels = [];
@@ -372,20 +375,20 @@ function launchNative({ system, file }) {
   const dolphinBin = path.join(config.dolphinApp || '/Applications/Dolphin.app', 'Contents', 'MacOS', 'Dolphin');
   if ((system === 'wii' || system === 'gc') && fs.existsSync(dolphinBin)) {
     if (nativeProc) { try { nativeProc.kill(); } catch {} }
-    nativeProc = spawn(dolphinBin, ['-b', '-C', 'Dolphin.Interface.SkipNKitWarning=True', '-e', rom], { detached: true, stdio: 'ignore' });
-    nativeProc.on('exit', () => { nativeProc = null; });
+    const p = nativeProc = spawn(dolphinBin, ['-b', '-C', 'Dolphin.Interface.SkipNKitWarning=True', '-e', rom], { detached: true, stdio: 'ignore' });
+    p.on('exit', () => { if (nativeProc === p) nativeProc = null; }); // only forget it if it's still the current game
     nativeProc.unref();
-    return { ok: true, core: 'Dolphin' };
+    return { ok: true, core: 'Dolphin', pid: p.pid };
   }
   const core = findCore(system);
   if (!core) return { ok: false, error: `No native core for "${system}" in ${config.coresDir}. Open RetroArch → Online Updater → Core Downloader and install one of: ${(NATIVE_CORES[system] || []).join(', ')}` };
   const bin = path.join(config.retroarchApp, 'Contents', 'MacOS', 'RetroArch');
   if (!fs.existsSync(bin)) return { ok: false, error: 'RetroArch not found at ' + config.retroarchApp };
   if (nativeProc) { try { nativeProc.kill(); } catch {} }
-  nativeProc = spawn(bin, ['-L', core, rom], { detached: true, stdio: 'ignore' });
-  nativeProc.on('exit', () => { nativeProc = null; });
+  const p = nativeProc = spawn(bin, ['-L', core, rom], { detached: true, stdio: 'ignore' });
+  p.on('exit', () => { if (nativeProc === p) nativeProc = null; });
   nativeProc.unref();
-  return { ok: true, core: path.basename(core) };
+  return { ok: true, core: path.basename(core), pid: p.pid };
 }
 
 // ---------- self update ----------
@@ -432,7 +435,11 @@ const server = http.createServer(async (req, res) => {
       case '/api/packages': return send(res, 200, await packages());
       case '/proxy': return proxy(req, res, u);
       case '/api/launch': return send(res, 200, launchNative(await readBody(req)));
-      case '/api/stop-native': if (nativeProc) nativeProc.kill(); return send(res, 200, { ok: true });
+      case '/api/stop-native': { // with a pid, only stop that game (another console may have started a newer one)
+        const b = req.method === 'POST' ? await readBody(req).catch(() => ({})) : {};
+        if (nativeProc && (!b.pid || b.pid === nativeProc.pid)) nativeProc.kill();
+        return send(res, 200, { ok: true });
+      }
       case '/api/state':
         if (req.method === 'POST') { await fsp.writeFile(ROOM_FILE, JSON.stringify(await readBody(req))); return send(res, 200, { ok: true }); }
         try { return send(res, 200, JSON.parse(await fsp.readFile(ROOM_FILE, 'utf8'))); } catch { return send(res, 200, {}); }

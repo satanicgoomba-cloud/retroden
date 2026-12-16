@@ -117,6 +117,38 @@ Set `"slot"` in a `hardware` entry to choose how games go in:
 | `lid` | The `lid` node swings open, the disc drops into the `slot`, and the lid closes. Taking the disc out opens it again |
 | `case` | For consoles that don't open: the game case is laid flat on top, at the `slot`, and the game starts as soon as it's set down. Pick the case up to stop it |
 
+## Room styles
+
+A package can also restyle the room. Add a `rooms` section; each entry shows up in Tab → Settings → Room → *Room style*. Pick one and the page reloads with it. *Classic* is the built-in room.
+
+```jsonc
+"rooms": {
+  "70s": {
+    "name": "1970s conversation pit",                          // shown in the Room style list
+    "floor":    { "texture": "textures/shag.jpg", "repeat": [4, 4], "roughness": 1 },
+    "wall":     { "texture": "textures/wallpaper.jpg", "repeat": [6, 2] },
+    "wainscot": { "texture": "textures/panelling.jpg", "height": 1.0, "repeat": [8, 1] }, // lower band on all 4 walls
+    "ceiling":  "#e8dcc4",
+    "baseboard": "#5a3a20",
+    "rug": false,                                              // no rug, or { "texture", "size": [w, d], "position": [x, z], "round": true }
+    "hide": ["couch", "lamp", "posters"],                      // couch, lamp, rug, posters, coffeeTable
+    "light": { "color": "#ffb070", "intensity": 1.0 },         // colour and multiplier for the room's soft fill light
+    "decor": [
+      { "model": "models/lava-lamp.glb", "position": [-3.4, 0.55, 0.35], "rotation": 90, "height": 0.42,
+        "surface": false,                                      // true: consoles, TVs and games can be put on it
+        "light": { "color": "#ff5a00", "intensity": 1.5, "distance": 2.5, "y": 0.3 } }
+    ],
+    "posters": [ { "image": "posters/neon-drive.jpg", "position": [-1.6, 1.85, -3.49], "rotation": 0, "height": 0.9 } ]
+  }
+}
+```
+
+- `floor`, `wall`, `wainscot` take `texture` (jpg or png, tiled `repeat` times), `color`, `roughness`, or just a colour string. `ceiling` and `baseboard` take a colour. Leave one out to keep the built-in surface.
+- **Decor** models are .glb like everything else. Size one with `height`, `width` (x), `length` (longest of x and z) or `scale`; leave all four out to use it as modelled. It's then set with its bottom centre at `position` (metres; y is the height of whatever it stands on, 0 for the floor) and turned `rotation` degrees. The front faces +Z before turning. `light` adds a glow without shadows, `y` metres above its base.
+- **Posters** are framed pictures centred at `position`, facing +Z turned by `rotation`. Give `height` (and `width` if you don't want the picture's own shape).
+- The room is 8 × 7 × 2.8 m: x −4 to 4 (east is +x), z −3.5 to 3.5 (the TV wall is z −3.5), y up. The TV stand, bookcases, credenza, side and corner tables, window and console spots always stay, so keep decor clear of them.
+- A model or picture that won't load is skipped and listed as a package error. The rest of the room still loads.
+
 ## Ids
 
 **Systems** (`hardware`, `controllers`, `media`, `names.systems`, `names.consoles`):

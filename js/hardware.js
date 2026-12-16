@@ -49,11 +49,11 @@ export const TV_INPUTS = { console58: 1, portable74: 1, wood83: 2, black94: 2, s
 // A package is a folder (or .zip) with package.json + model files. See PACKAGES.md.
 const loader = new GLTFLoader();
 const glbCache = new Map(); // url -> THREE.Group (template)
-export const PKG = { active: [], names: {}, systems: {}, hardware: {}, controllers: {}, tvs: {}, media: {}, room: null, errors: [] };
+export const PKG = { active: [], names: {}, systems: {}, hardware: {}, controllers: {}, tvs: {}, media: {}, room: null, rooms: [], errors: [] };
 
 // sources: [{ id, json, resolve(path) -> Promise<url> }]
 export async function applyPackages(sources) {
-  PKG.active = []; PKG.errors = [];
+  PKG.active = []; PKG.errors = []; PKG.rooms = [];
   for (const k of ['names', 'systems', 'hardware', 'controllers', 'tvs', 'media']) PKG[k] = {};
   for (const src of sources) {
     const j = src.json || {};
@@ -69,8 +69,43 @@ export async function applyPackages(sources) {
         PKG[sec][id] = e;
       }
     }
+    for (const [key, r] of Object.entries(j.rooms || {})) if (r && typeof r === 'object') PKG.rooms.push(await resolveRoom(src, key, r));
   }
   return PKG;
+}
+// Room style: resolve every path; a model or image that fails is reported and left out, never the whole room.
+async function resolveRoom(src, key, r) {
+  const url = async (p) => { try { return await src.resolve(p); } catch (err) { PKG.errors.push(`${src.id}: rooms.${key}: ${p}: ${err.message || err}`); return null; } };
+  // a hand-written package can get a field's type wrong: keep what's usable, drop the rest (never throw)
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const nums = (v, n) => (Array.isArray(v) && v.length >= n && v.slice(0, n).every(Number.isFinite) ? v.slice(0, n) : undefined);
+  const num = (v) => (Number.isFinite(v) ? v : undefined);
+  const out = { id: `${src.id}:${key}`, name: typeof r.name === 'string' ? r.name : key, hide: arr(r.hide).filter((h) => typeof h === 'string'), decor: [], posters: [] };
+  if (r.light && typeof r.light === 'object') out.light = { color: typeof r.light.color === 'string' ? r.light.color : undefined, intensity: num(r.light.intensity) };
+  for (const k of ['floor', 'wall', 'wainscot', 'ceiling', 'baseboard', 'rug']) {
+    const v = r[k];
+    if (typeof v === 'string' || v === false) { out[k] = v; continue; }
+    if (!v || typeof v !== 'object') continue;
+    const o = { ...v, repeat: nums(v.repeat, 2), size: nums(v.size, 2), position: nums(v.position, 2), height: num(v.height), roughness: num(v.roughness) };
+    if (typeof v.texture === 'string') o._url = await url(v.texture);
+    out[k] = o;
+  }
+  const place = (d) => ({ position: nums(d.position, 3) || nums(d.position, 2) && [d.position[0], 1.6, d.position[1]] || [0, 0, 0], rotation: num(d.rotation) || 0, height: num(d.height), width: num(d.width), length: num(d.length) });
+  for (const d of arr(r.decor)) {
+    if (typeof d?.model !== 'string') continue;
+    const u = await url(d.model); if (!u) continue;
+    const scale = num(d.scale) ?? nums(d.scale, 3);
+    const light = d.light && typeof d.light === 'object' ? { color: typeof d.light.color === 'string' ? d.light.color : undefined, intensity: num(d.light.intensity), distance: num(d.light.distance), decay: num(d.light.decay), y: num(d.light.y) } : undefined;
+    out.decor.push({ model: d.model, _url: u, ...place(d), scale, surface: !!d.surface, light });
+  }
+  for (const p of arr(r.posters)) { if (typeof p?.image !== 'string') continue; const u = await url(p.image); if (u) out.posters.push({ image: p.image, _url: u, ...place(p), width: num(p.width) }); }
+  return out;
+}
+// Load the chosen room's decor models (only that room's, in parallel). Pieces that fail are dropped with a message.
+export async function preloadDecor(style) {
+  const bad = [];
+  await Promise.all(style.decor.map((d) => loadGLB(d._url).catch((err) => { bad.push(d); PKG.errors.push(`rooms: ${d.model}: ${err.message || err}`); })));
+  style.decor = style.decor.filter((d) => !bad.includes(d));
 }
 function deepMerge(a, b) { for (const [k, v] of Object.entries(b)) { if (v && typeof v === 'object' && !Array.isArray(v)) { a[k] = a[k] || {}; deepMerge(a[k], v); } else a[k] = v; } return a; }
 async function loadGLB(url) {
@@ -94,6 +129,8 @@ function instance(entry) {
   const find = (name) => { let hit = null; root.traverse((o) => { if (!hit && o.name && o.name.toLowerCase() === name.toLowerCase()) hit = o; }); return hit; };
   return { root: holder, find };
 }
+// A room-style decor model, as loaded (fitting and placement happen in the room builder).
+export function instanceDecor(d) { return d?._url ? instance({ _url: d._url })?.root || null : null; }
 // Put an anchor at a package node (by name) or at json coords, else at the default.
 function anchor(parent, name, inst, entry, fallback) {
   const a = new THREE.Object3D(); a.name = name;

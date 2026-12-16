@@ -637,7 +637,24 @@ export function posterTex(i) {
   }, 'poster' + i);
 }
 
-export function makeRoom(custom = {}) {
+// Room style (package "rooms" entry, textures already loaded as .map): a colour string or
+// { map, color, repeat, roughness } per surface. Anything missing keeps the built-in look.
+function styleTex(o, repeat) {
+  const t = o?.map; if (!t) return null;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(...(Array.isArray(o.repeat) ? o.repeat : repeat));
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; t.needsUpdate = true;
+  return t;
+}
+function styleMat(o, repeat, roughness) {
+  if (!o) return null;
+  if (typeof o === 'string') return mat(o, { roughness });
+  const map = styleTex(o, repeat);
+  if (!map && !o.color) return null;
+  return mat(o.color || 0xffffff, { ...(map ? { map } : {}), roughness: o.roughness ?? roughness });
+}
+
+export function makeRoom(custom = {}, style = null) {
+  const S = style || {};
   const g = new THREE.Group();
   const W = 8, D = 7, H = 2.8;
   const floorTex = custom.floor || woodTex('#7a5233', '#3d2715', 'floor', [6, 6]);
@@ -648,15 +665,18 @@ export function makeRoom(custom = {}) {
     c.fillStyle = 'rgba(255,220,160,0.05)'; for (let y = 0; y < h; y += 64) for (let x = 0; x < w; x += 64) { c.beginPath(); c.arc(x + 32 + ((y / 64) % 2) * 16, y + 32, 6, 0, 7); c.fill(); }
   }, 'wallpaper', [10, 3]);
   if (custom.wallpaper) { wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping; wallTex.repeat.set(6, 2); }
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), mat(0xffffff, { map: floorTex, roughness: 0.6 }));
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), styleMat(S.floor, [4, 4], 0.6) || mat(0xffffff, { map: floorTex, roughness: 0.6 }));
   floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; floor.name = 'floor'; g.add(floor);
-  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(W, D), mat(0xe8e4dc, { roughness: 0.95 }));
+  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(W, D), styleMat(S.ceiling, [4, 4], 0.95) || mat(0xe8e4dc, { roughness: 0.95 }));
   ceil.rotation.x = Math.PI / 2; ceil.position.y = H; g.add(ceil);
-  const wallM = mat(0xffffff, { map: wallTex, roughness: 0.9 });
+  const wallM = styleMat(S.wall, [6, 2], 0.9) || mat(0xffffff, { map: wallTex, roughness: 0.9 });
+  const baseM = styleMat(S.baseboard, [8, 1], 0.55) || mat(0xece6da);
+  const wainM = styleMat(S.wainscot, [8, 1], 0.8), wainH = S.wainscot?.height ?? 1;
   const walls = [[0, -D / 2, 0, W], [0, D / 2, Math.PI, W], [-W / 2, 0, Math.PI / 2, D], [W / 2, 0, -Math.PI / 2, D]];
   for (const [x, z, ry, len] of walls) {
     const w = new THREE.Mesh(new THREE.PlaneGeometry(len, H), wallM); w.position.set(x, H / 2, z); w.rotation.y = ry; w.receiveShadow = true; w.name = 'wall'; g.add(w);
-    const bb = box(len, 0.1, 0.02, mat(0xece6da), 0, 0.05, 0, g); bb.position.set(x + Math.sin(ry) * 0.01, 0.05, z + Math.cos(ry) * 0.01); bb.rotation.y = ry;
+    if (wainM) { const p = new THREE.Mesh(new THREE.PlaneGeometry(len, wainH), wainM); p.position.set(x + Math.sin(ry) * 0.006, wainH / 2, z + Math.cos(ry) * 0.006); p.rotation.y = ry; p.receiveShadow = true; p.name = 'wall'; g.add(p); }
+    const bb = box(len, 0.1, 0.02, baseM, 0, 0.05, 0, g); bb.position.set(x + Math.sin(ry) * 0.01, 0.05, z + Math.cos(ry) * 0.01); bb.rotation.y = ry;
   }
   // window with night sky
   const sky = canvasTex(512, 384, (c, w, h) => {
@@ -670,14 +690,19 @@ export function makeRoom(custom = {}) {
   const fr = plastic(0xf2efe8, 0.6);
   for (const [w, h, x, y] of [[1.7, 0.05, 0, 0.575], [1.7, 0.05, 0, -0.575], [0.05, 1.2, 0.825, 0], [0.05, 1.2, -0.825, 0], [0.03, 1.1, 0, 0], [1.6, 0.03, 0, 0]]) box(w, h, 0.04, fr, -1.6 - x, 1.6 + y, D / 2 - 0.02, g);
   box(1.8, 0.04, 0.15, fr, -1.6, 1.0, D / 2 - 0.07, g);
-  // rug
-  const rugTex = canvasTex(512, 384, (c, w, h) => {
-    c.fillStyle = '#6b1e2a'; c.fillRect(0, 0, w, h); c.strokeStyle = '#e8c070'; c.lineWidth = 10; c.strokeRect(20, 20, w - 40, h - 40);
-    c.strokeStyle = '#1f3550'; c.lineWidth = 16; c.strokeRect(46, 46, w - 92, h - 92);
-    c.fillStyle = '#e8c070'; for (let i = 0; i < 5; i++) { c.save(); c.translate(w / 2, h / 2); c.rotate(i * Math.PI / 5); c.fillRect(-90, -6, 180, 12); c.restore(); }
-  }, 'rug');
-  const rug = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 2.4), mat(0xffffff, { map: rugTex, roughness: 1 }));
-  rug.rotation.x = -Math.PI / 2; rug.position.set(0, 0.004, -0.4); rug.receiveShadow = true; rug.name = 'floor'; g.add(rug);
+  // rug (style: false = none, or { texture, size, position, round } replaces it; hide 'rug' drops only the built-in one)
+  const R = S.rug && typeof S.rug === 'object' ? S.rug : null;
+  if (S.rug !== false && (R || !S.hide?.includes('rug'))) {
+    const rugTex = canvasTex(512, 384, (c, w, h) => {
+      c.fillStyle = '#6b1e2a'; c.fillRect(0, 0, w, h); c.strokeStyle = '#e8c070'; c.lineWidth = 10; c.strokeRect(20, 20, w - 40, h - 40);
+      c.strokeStyle = '#1f3550'; c.lineWidth = 16; c.strokeRect(46, 46, w - 92, h - 92);
+      c.fillStyle = '#e8c070'; for (let i = 0; i < 5; i++) { c.save(); c.translate(w / 2, h / 2); c.rotate(i * Math.PI / 5); c.fillRect(-90, -6, 180, 12); c.restore(); }
+    }, 'rug');
+    const [rw, rd] = R?.size || [3.2, 2.4], [rx, rz] = R?.position || [0, -0.4];
+    const rugGeo = R?.round ? new THREE.CircleGeometry(0.5, 64).scale(rw, rd, 1) : new THREE.PlaneGeometry(rw, rd);
+    const rug = new THREE.Mesh(rugGeo, mat(R?.color || 0xffffff, { map: styleTex(R, [1, 1]) || rugTex, roughness: R?.roughness ?? 1 }));
+    rug.rotation.x = -Math.PI / 2; rug.position.set(rx, 0.004, rz); rug.receiveShadow = true; rug.name = 'floor'; g.add(rug);
+  }
   return { group: g, W, D, H };
 }
 
