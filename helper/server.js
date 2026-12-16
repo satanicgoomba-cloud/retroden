@@ -62,6 +62,18 @@ function defaultConfig() {
 let config = defaultConfig();
 try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) }; } catch {}
 const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+// Google Drive installed after the helper? Move the library onto Drive if we were on the local fallback.
+(function adoptDrive() {
+  const drive = detectDriveRoot();
+  if (!drive || config.driveRoot) return;
+  const fallback = path.join(HOME, 'RetroDen Library');
+  if (![config.gamesDir, config.tvDir, config.customDir].every((d) => d && d.startsWith(fallback))) return;
+  const d = defaultConfig();
+  Object.assign(config, { driveRoot: drive, gamesDir: d.gamesDir, tvDir: d.tvDir, customDir: d.customDir });
+  try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {}
+  console.log('[retroden] Google Drive detected; library moved to', path.dirname(d.gamesDir));
+})();
+setInterval(() => { if (!config.driveRoot && detectDriveRoot()) process.exit(0); }, 60 * 1000); // restart to adopt Drive
 if (!fs.existsSync(CONFIG_FILE)) saveConfig();
 
 function ensureLibraryFolders() {
