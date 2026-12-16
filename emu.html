@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>RetroDen core</title>
+<style>html,body{margin:0;background:#000;overflow:hidden;width:100%;height:100%}#game{width:100%;height:100%}</style>
+<script>
+// One libretro core per console, hosted by the room. Only the "active" console
+// (the one you're sitting at) receives gamepad input.
+(function () {
+  const real = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
+  window.__active = false;
+  navigator.getGamepads = () => (window.__active ? real() : [null, null, null, null]);
+  const q = new URLSearchParams(location.search);
+  window.__id = q.get('id');
+  window.EJS_player = '#game';
+  window.EJS_core = q.get('core');
+  window.EJS_gameUrl = q.get('rom');
+  window.EJS_gameName = q.get('name') || 'game';
+  window.EJS_gameID = q.get('name') || 'game';
+  window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+  window.EJS_startOnLoaded = true;
+  window.EJS_color = '#222';
+  window.EJS_volume = 0.8;
+  window.EJS_disableAutoLang = true;
+  window.EJS_noAutoFocus = true;
+  if (q.get('bios')) window.EJS_biosUrl = q.get('bios');
+  const post = (m) => parent.postMessage({ ...m, id: window.__id, src: 'retroden-emu' }, '*');
+  window.EJS_ready = () => post({ type: 'ready' });
+  window.EJS_onGameStart = () => {
+    const tryCanvas = (n = 0) => {
+      const c = document.querySelector('#game canvas');
+      if (c && c.width > 0) post({ type: 'started' });
+      else if (n < 100) setTimeout(() => tryCanvas(n + 1), 100);
+    };
+    tryCanvas();
+  };
+  // Stand up from the game: Escape or F1 (or Start+Select on a pad).
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Escape' || e.code === 'F1') { e.preventDefault(); post({ type: 'exit' }); }
+  }, true);
+  setInterval(() => {
+    if (!window.__active) return;
+    for (const p of real()) if (p && p.buttons[8] && p.buttons[9] && p.buttons[8].pressed && p.buttons[9].pressed) post({ type: 'exit' });
+  }, 150);
+  window.addEventListener('error', (e) => post({ type: 'error', message: String(e.message || e) }));
+})();
+</script>
+</head>
+<body>
+<div id="game"></div>
+<script src="https://cdn.emulatorjs.org/stable/data/loader.js"></script>
+</body>
+</html>

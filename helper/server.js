@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+// RetroDen local helper — serves your Google Drive library (ROMs, TV videos, labels,
+// posters) to the RetroDen web app and launches native RetroArch. No dependencies.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const { spawn, execFile } = require('child_process');
+
+const VERSION = '1.0.0';
+const HOME = os.homedir();
+const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
+const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
+const ROOM_FILE = path.join(STATE_DIR, 'room.json');
+const REPO_DIR = path.resolve(__dirname, '..');
+
+const VIDEO_EXT = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', 'ogv', '3gp']);
+const NATIVE_VIDEO = new Set(['mp4', 'm4v', 'mov', 'webm', 'ogv']);
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+const MIME = {
+  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', ogv: 'video/ogg',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+  json: 'application/json', txt: 'text/plain',
+};
+
+fs.mkdirSync(STATE_DIR, { recursive: true });
+
+// ---------- config ----------
+function detectDriveRoot() {
+  const cs = path.join(HOME, 'Library', 'CloudStorage');
+  try {
+    for (const d of fs.readdirSync(cs)) {
+      if (!d.startsWith('GoogleDrive')) continue;
+      for (const sub of ['My Drive', 'Meine Ablage', 'Mi unidad', 'Mon Drive']) {
+        const p = path.join(cs, d, sub);
+        if (fs.existsSync(p)) return p;
+      }
+      return path.join(cs, d);
+    }
+  } catch {}
+  if (fs.existsSync('/Volumes/GoogleDrive/My Drive')) return '/Volumes/GoogleDrive/My Drive';
+  return null;
+}
+
+function defaultConfig() {
+  const drive = detectDriveRoot();
+  const base = drive ? path.join(drive, 'RetroDen') : path.join(HOME, 'RetroDen Library');
+  return {
+    port: 7777,
+    driveRoot: drive,
+    gamesDir: path.join(base, 'Games'),
+    tvDir: path.join(base, 'TV'),
+    customDir: path.join(base, 'Custom'),
+    retroarchApp: '/Applications/RetroArch.app',
+    coresDir: path.join(HOME, 'Library', 'Application Support', 'RetroArch', 'cores'),
+    autoUpdate: true,
+  };
+}
+
+let config = defaultConfig();
+try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) }; } catch {}
+const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+if (!fs.existsSync(CONFIG_FILE)) saveConfig();
+
+function ensureLibraryFolders() {
+  for (const d of [config.gamesDir, config.tvDir, config.customDir]) {
+    try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  }
+  for (const d of ['Labels', 'Posters', 'Misc']) {
+    try { fs.mkdirSync(path.join(config.customDir, d), { recursive: true }); } catch {}
+  }
+  const readme = path.join(config.gamesDir, 'PUT ONE FOLDER PER SYSTEM HERE.txt');
+  if (!fs.existsSync(readme)) {
+    try {
+      fs.writeFileSync(readme, [
+        'RetroDen library (same layout as EmuVR):',
+        '',
+        '  Games/NES/Some Game (USA).nes',
+        '  Games/SNES/...   Games/N64/...   Games/Genesis/...   Games/PS1/...',
+        '  Games/GB/  GBC/  GBA/  Master System/  Game Gear/  Atari 2600/  PC Engine/  Arcade/ ...',
+        '',
+        'Custom cartridge labels: Custom/Labels/<System Folder>/<rom name without extension>.png',
+        'Posters: Custom/Posters/*.png     Room textures: Custom/Misc/wallpaper.png, floor.png',
+        'TV channels: TV/<Channel Name>/<videos, any subfolders>',
+      ].join('\n'));
+    } catch {}
+  }
+}
+ensureLibraryFolders();
+
+// ---------- helpers ----------
+const ext = (f) => path.extname(f).slice(1).toLowerCase();
+const isHidden = (n) => n.startsWith('.') || n.startsWith('._') || n === 'Icon\r';
+
+async function walk(dir, filter, rel = '', out = [], depth = 0) {
+  if (depth > 6) return out;
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return out; }
+  entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (const e of entries) {
+    if (isHidden(e.name)) continue;
+    const r = rel ? rel + '/' + e.name : e.name;
+    if (e.isDirectory()) await walk(path.join(dir, e.name), filter, r, out, depth + 1);
+    else if (filter(e.name)) out.push(r);
+  }
+  return out;
+}
+
+function rootFor(name) {
+  return { games: config.gamesDir, tv: config.tvDir, custom: config.customDir }[name];
+}
+
+function safeJoin(root, rel) {
+  const p = path.resolve(root, rel || '');
+  if (p !== root && !p.startsWith(path.resolve(root) + path.sep)) throw new Error('bad path');
+  return p;
+}
+
+function send(res, code, body, headers = {}) {
+  const isObj = typeof body === 'object' && !Buffer.isBuffer(body);
+  res.writeHead(code, { 'Content-Type': isObj ? 'application/json' : 'text/plain', ...headers });
+  res.end(isObj ? JSON.stringify(body) : body);
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const s = Buffer.concat(chunks).toString('utf8');
+  return s ? JSON.parse(s) : {};
+}
+
+// ---------- library ----------
+async function library() {
+  const systems = [];
+  let dirs = [];
+  try { dirs = (await fsp.readdir(config.gamesDir, { withFileTypes: true })).filter((d) => d.isDirectory() && !isHidden(d.name)); } catch {}
+  for (const d of dirs) {
+    const sysDir = path.join(config.gamesDir, d.name);
+    const files = await walk(sysDir, (n) => !['txt', 'nfo', 'jpg', 'png', 'srm', 'sav', 'state', 'cfg', 'xml', 'dat', 'db'].includes(ext(n)));
+    // multi-disc / cue: hide .bin when a .cue references it
+    const cues = new Set(files.filter((f) => ext(f) === 'cue').map((f) => f.slice(0, -4)));
+    const games = files
+      .filter((f) => !(ext(f) === 'bin' && [...cues].some((c) => f.startsWith(c))))
+      .map((f) => ({ name: path.basename(f).replace(/\.[^.]+$/, ''), file: d.name + '/' + f, ext: ext(f) }));
+    const labelsDir = path.join(config.customDir, 'Labels', d.name);
+    let labels = [];
+    try { labels = (await fsp.readdir(labelsDir)).filter((n) => IMAGE_EXT.has(ext(n))); } catch {}
+    const labelMap = new Map(labels.map((n) => [n.replace(/\.[^.]+$/, '').toLowerCase(), 'Labels/' + d.name + '/' + n]));
+    for (const g of games) {
+      const l = labelMap.get(g.name.toLowerCase());
+      if (l) g.label = l;
+    }
+    systems.push({ folder: d.name, games });
+  }
+  return { systems };
+}
+
+async function channels() {
+  const out = [];
+  let entries = [];
+  try { entries = await fsp.readdir(config.tvDir, { withFileTypes: true }); } catch {}
+  const rootFiles = entries.filter((e) => e.isFile() && VIDEO_EXT.has(ext(e.name)) && !isHidden(e.name)).map((e) => e.name);
+  for (const e of entries) {
+    if (!e.isDirectory() || isHidden(e.name)) continue;
+    const files = await walk(path.join(config.tvDir, e.name), (n) => VIDEO_EXT.has(ext(n)));
+    if (files.length) out.push({ name: e.name, files: files.map((f) => e.name + '/' + f) });
+  }
+  if (rootFiles.length) out.push({ name: 'Drive Mix', files: rootFiles });
+  return { channels: out };
+}
+
+async function custom() {
+  const list = async (sub) => {
+    try { return (await fsp.readdir(path.join(config.customDir, sub))).filter((n) => IMAGE_EXT.has(ext(n)) && !isHidden(n)).map((n) => sub + '/' + n); } catch { return []; }
+  };
+  return { posters: await list('Posters'), misc: await list('Misc') };
+}
+
+// ---------- file streaming (with Range) ----------
+function probeCodec(file) {
+  return new Promise((resolve) => {
+    execFile('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', file], (err, out) => resolve(err ? null : out.trim()));
+  });
+}
+
+async function serveFile(req, res, u) {
+  const root = rootFor(u.searchParams.get('root'));
+  if (!root) return send(res, 400, { error: 'bad root' });
+  let file;
+  try { file = safeJoin(root, u.searchParams.get('path')); } catch { return send(res, 400, { error: 'bad path' }); }
+  let st;
+  try { st = await fsp.stat(file); } catch { return send(res, 404, { error: 'not found' }); }
+  const e = ext(file);
+
+  // Videos the browser can't play natively get remuxed/transcoded to fragmented MP4 on the fly.
+  if (VIDEO_EXT.has(e) && !NATIVE_VIDEO.has(e)) return transcode(req, res, file, Number(u.searchParams.get('t') || 0));
+
+  const type = MIME[e] || 'application/octet-stream';
+  const range = req.headers.range;
+  if (range) {
+    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    let start = m[1] ? parseInt(m[1], 10) : 0;
+    let end = m[2] ? parseInt(m[2], 10) : st.size - 1;
+    if (!m[1] && m[2]) { start = st.size - parseInt(m[2], 10); end = st.size - 1; }
+    end = Math.min(end, st.size - 1);
+    if (start > end) return send(res, 416, '', { 'Content-Range': `bytes */${st.size}` });
+    res.writeHead(206, { 'Content-Type': type, 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Accept-Ranges': 'bytes' });
+    fs.createReadStream(file, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'Accept-Ranges': 'bytes' });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file).pipe(res);
+  }
+}
+
+async function transcode(req, res, file, startAt) {
+  const codec = await probeCodec(file);
+  const copy = codec === 'h264';
+  const args = ['-hide_banner', '-loglevel', 'error'];
+  if (startAt > 0) args.push('-ss', String(startAt));
+  args.push('-i', file, '-map', '0:v:0', '-map', '0:a:0?');
+  if (copy) args.push('-c:v', 'copy');
+  else args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:min(720\\,ih)');
+  args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+  res.writeHead(200, { 'Content-Type': 'video/mp4', 'X-Transcoded': copy ? 'remux' : 'transcode' });
+  const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'inherit'] });
+  ff.on('error', () => res.end());
+  ff.stdout.pipe(res);
+  req.on('close', () => ff.kill('SIGKILL'));
+}
+
+// ---------- native RetroArch ----------
+const NATIVE_CORES = {
+  nes: ['mesen', 'fceumm', 'nestopia'], snes: ['snes9x', 'bsnes'], n64: ['mupen64plus_next', 'parallel_n64'],
+  gb: ['gambatte', 'sameboy', 'mgba'], gbc: ['gambatte', 'sameboy', 'mgba'], gba: ['mgba', 'vbam'],
+  nds: ['melondsds', 'melonds', 'desmume'], genesis: ['genesis_plus_gx', 'picodrive'], sms: ['genesis_plus_gx', 'picodrive'],
+  gg: ['genesis_plus_gx'], segacd: ['genesis_plus_gx', 'picodrive'], s32x: ['picodrive'], saturn: ['mednafen_saturn', 'yabause', 'kronos'],
+  dreamcast: ['flycast'], psx: ['swanstation', 'pcsx_rearmed', 'mednafen_psx_hw', 'mednafen_psx'], pce: ['mednafen_pce_fast', 'mednafen_pce'],
+  atari2600: ['stella', 'stella2014'], atari7800: ['prosystem'], lynx: ['handy', 'mednafen_lynx'], ngp: ['mednafen_ngp', 'race'],
+  ws: ['mednafen_wswan'], arcade: ['fbneo', 'mame2003_plus', 'mame'], vb: ['mednafen_vb'], coleco: ['gearcoleco', 'bluemsx'],
+  jaguar: ['virtualjaguar'], '3do': ['opera'],
+};
+let nativeProc = null;
+
+function findCore(system) {
+  let files = [];
+  try { files = fs.readdirSync(config.coresDir); } catch {}
+  for (const c of NATIVE_CORES[system] || []) {
+    const f = c + '_libretro.dylib';
+    if (files.includes(f)) return path.join(config.coresDir, f);
+  }
+  return null;
+}
+
+function launchNative({ system, file }) {
+  const rom = safeJoin(config.gamesDir, file);
+  const core = findCore(system);
+  if (!core) return { ok: false, error: `No native core for "${system}" in ${config.coresDir}. Open RetroArch → Online Updater → Core Downloader and install one of: ${(NATIVE_CORES[system] || []).join(', ')}` };
+  const bin = path.join(config.retroarchApp, 'Contents', 'MacOS', 'RetroArch');
+  if (!fs.existsSync(bin)) return { ok: false, error: 'RetroArch not found at ' + config.retroarchApp };
+  if (nativeProc) { try { nativeProc.kill(); } catch {} }
+  nativeProc = spawn(bin, ['-L', core, rom], { detached: true, stdio: 'ignore' });
+  nativeProc.on('exit', () => { nativeProc = null; });
+  nativeProc.unref();
+  return { ok: true, core: path.basename(core) };
+}
+
+// ---------- self update ----------
+function selfUpdate() {
+  if (!config.autoUpdate || !fs.existsSync(path.join(REPO_DIR, '.git'))) return;
+  execFile('git', ['-C', REPO_DIR, 'pull', '--ff-only', '--quiet'], (err, stdout) => {
+    if (err) return;
+    execFile('git', ['-C', REPO_DIR, 'log', '-1', '--format=%H'], (e2, head) => {
+      if (global.__head && head.trim() !== global.__head) {
+        console.log('[retroden] update pulled, restarting');
+        process.exit(0); // launchd KeepAlive restarts us on the new code
+      }
+      global.__head = head.trim();
+    });
+  });
+}
+selfUpdate();
+setInterval(selfUpdate, 30 * 60 * 1000);
+
+// ---------- server ----------
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, X-Transcoded');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  const u = new URL(req.url, 'http://localhost');
+  try {
+    switch (u.pathname) {
+      case '/api/status':
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config, driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), nativeRunning: !!nativeProc });
+      case '/api/config': {
+        if (req.method !== 'POST') return send(res, 200, config);
+        const body = await readBody(req);
+        for (const k of ['gamesDir', 'tvDir', 'customDir', 'retroarchApp', 'coresDir', 'autoUpdate']) if (k in body) config[k] = body[k];
+        saveConfig(); ensureLibraryFolders();
+        return send(res, 200, config);
+      }
+      case '/api/library': return send(res, 200, await library());
+      case '/api/channels': return send(res, 200, await channels());
+      case '/api/custom': return send(res, 200, await custom());
+      case '/api/launch': return send(res, 200, launchNative(await readBody(req)));
+      case '/api/stop-native': if (nativeProc) nativeProc.kill(); return send(res, 200, { ok: true });
+      case '/api/state':
+        if (req.method === 'POST') { await fsp.writeFile(ROOM_FILE, JSON.stringify(await readBody(req))); return send(res, 200, { ok: true }); }
+        try { return send(res, 200, JSON.parse(await fsp.readFile(ROOM_FILE, 'utf8'))); } catch { return send(res, 200, {}); }
+      case '/file': return serveFile(req, res, u);
+      case '/': return send(res, 200, 'RetroDen helper ' + VERSION + ' is running. Open the RetroDen web app.');
+      default: return send(res, 404, { error: 'not found' });
+    }
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) send(res, 500, { error: String(err.message || err) });
+  }
+});
+
+server.listen(config.port, '127.0.0.1', () => {
+  console.log(`[retroden] helper ${VERSION} on http://127.0.0.1:${config.port}`);
+  console.log(`[retroden] games: ${config.gamesDir}`);
+  console.log(`[retroden] tv:    ${config.tvDir}`);
+});

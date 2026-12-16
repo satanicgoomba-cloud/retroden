@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RetroDen</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='6' y='12' width='52' height='38' rx='8' fill='%23222'/><rect x='12' y='17' width='34' height='28' rx='5' fill='%2337c6ff'/><circle cx='52' cy='22' r='3' fill='%23ffb000'/><circle cx='52' cy='32' r='3' fill='%23ffb000'/></svg>">
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="emu-host"></div>
+<div id="app"></div>
+
+<div id="crosshair"></div>
+<div id="hint"></div>
+<div id="toasts"></div>
+<div id="status"><span id="st-helper" class="chip">Helper…</span><span id="st-spotify" class="chip off">Spotify</span><span id="st-mode" class="chip">Browser cores</span></div>
+<div id="sit-hud" hidden></div>
+
+<div id="start" class="overlay">
+  <div class="card">
+    <h1>RETRO<span>DEN</span></h1>
+    <p class="sub">Your games, your Drive, your records, in one room.</p>
+    <button id="enter" class="big">Click to enter</button>
+    <div class="keys">
+      <div><b>WASD</b> move · <b>Mouse</b> look · <b>Shift</b> run · <b>C</b> crouch</div>
+      <div><b>Click</b> pick up / place / insert / press · <b>E</b> use (power, sit at TV, slide record out)</div>
+      <div><b>G</b> grab big things (TVs, consoles, turntable) · <b>R</b>/wheel rotate held · <b>Q</b> put back</div>
+      <div><b>[ ]</b> change channel on the TV you're looking at · <b>Tab</b> menu · <b>Esc</b> stand up</div>
+    </div>
+    <div id="helper-warning" hidden class="warn"></div>
+  </div>
+</div>
+
+<div id="menu" class="overlay" hidden>
+  <div class="panel">
+    <nav>
+      <button data-tab="library" class="on">Games</button>
+      <button data-tab="tvs">TVs</button>
+      <button data-tab="records">Records</button>
+      <button data-tab="spawn">Add items</button>
+      <button data-tab="settings">Settings</button>
+      <button id="menu-close" class="close">Close (Tab)</button>
+    </nav>
+    <section data-tab="library" class="on">
+      <div class="row"><input id="lib-search" placeholder="Search your games…"><select id="lib-system"></select></div>
+      <div id="lib-list" class="list"></div>
+    </section>
+    <section data-tab="tvs"><div id="tv-list" class="list"></div></section>
+    <section data-tab="records">
+      <div id="sp-login"></div>
+      <div id="sp-main" hidden>
+        <div class="row"><input id="sp-search" placeholder="Search songs, albums, playlists…"><button id="sp-go">Search</button></div>
+        <div class="queuebar"><span id="sp-queue-info">Queue: empty</span>
+          <button id="sp-press-queue">Press queue record</button>
+          <label><input type="checkbox" id="sp-shuffle"> Shuffle</label>
+          <button id="sp-clear">Clear</button></div>
+        <div id="sp-results" class="list"></div>
+      </div>
+    </section>
+    <section data-tab="spawn"><div id="spawn-list" class="grid"></div></section>
+    <section data-tab="settings"><div id="settings"></div></section>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
