@@ -100,47 +100,67 @@ const blackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); bl
 const SCREEN_VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`;
 const SCREEN_FS = `
 precision highp float;
-uniform sampler2D map; uniform float mode; uniform float time; uniform float curve; uniform float scan;
-uniform vec2 res; uniform float bright; uniform float warm; uniform float fit; uniform vec2 texAspect; uniform float osd;
+uniform sampler2D map; uniform sampler2D osdMap; uniform float osd;
+uniform float mode; uniform float time; uniform float curve; uniform float scan; uniform float mask;
+uniform float bleed; uniform float blur; uniform float noise; uniform vec2 res; uniform float bright; uniform float warm;
+uniform float fit; uniform vec2 texAspect; uniform vec2 scrAspect;
 varying vec2 vUv;
 float rand(vec2 c){ return fract(sin(dot(c, vec2(12.9898,78.233))) * 43758.5453); }
 vec2 warp(vec2 uv){ uv = uv*2.0-1.0; vec2 o = abs(uv.yx)/vec2(5.0,4.0); uv = uv + uv*o*o*curve; return uv*0.5+0.5; }
+vec3 tap(vec2 t, float px){
+  vec3 c;
+  if (bleed > 0.01) c = vec3(texture2D(map, t + vec2(px*bleed,0.0)).r, texture2D(map, t).g, texture2D(map, t - vec2(px*bleed,0.0)).b);
+  else c = texture2D(map, t).rgb;
+  if (blur > 0.5) c = c*0.5 + 0.25*texture2D(map, t + vec2(px*1.5,0.0)).rgb + 0.25*texture2D(map, t - vec2(px*1.5,0.0)).rgb;
+  return c;
+}
 void main(){
   vec2 uv = warp(vUv);
   if (uv.x<0.0||uv.x>1.0||uv.y<0.0||uv.y>1.0){ gl_FragColor = vec4(0.0,0.0,0.0,1.0); return; }
   vec3 col = vec3(0.0);
   if (mode < 0.5) { col = vec3(0.012,0.014,0.016); }
-  else if (mode < 1.5) { // static
+  else if (mode < 1.5) {
     float n = rand(floor(uv*res*0.5) + floor(time*60.0)); col = vec3(n*0.75 + 0.05);
     col *= 0.85 + 0.15*sin(uv.y*40.0 + time*12.0);
-  } else if (mode < 2.5) { // signal: letterbox/pillarbox into screen aspect
+  } else if (mode < 2.5) {
     vec2 t = uv;
-    float sa = res.x/res.y; float ta = texAspect.x/texAspect.y;
+    float sa = scrAspect.x/scrAspect.y; float ta = texAspect.x/texAspect.y;
     if (fit > 0.5) { if (ta > sa) { float s = sa/ta; t.y = (t.y-0.5)/s+0.5; } else { float s = ta/sa; t.x = (t.x-0.5)/s+0.5; } }
     if (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) col = vec3(0.0);
-    else {
-      if (scan > 0.5) { // light chroma bleed
-        float px = 1.0/res.x;
-        col = vec3(texture2D(map, t + vec2(px*0.6,0.0)).r, texture2D(map, t).g, texture2D(map, t - vec2(px*0.6,0.0)).b);
-      } else col = texture2D(map, t).rgb;
-    }
-  } else { col = vec3(0.05,0.12,0.55); } // blue input screen
-  if (scan > 0.5) {
-    col *= 0.78 + 0.22*pow(abs(sin(uv.y*res.y*3.14159)), 1.5);
-    float m = mod(gl_FragCoord.x, 3.0); col *= vec3(m<1.0?1.08:0.96, m>=1.0&&m<2.0?1.08:0.96, m>=2.0?1.08:0.96);
-    vec2 v = uv*(1.0-uv.yx); col *= clamp(pow(v.x*v.y*18.0, 0.22), 0.0, 1.0);
-  }
+    else col = tap(t, 1.0/res.x);
+    if (noise > 0.0) col += (rand(uv*res + time) - 0.5) * noise;
+  } else { col = vec3(0.05,0.12,0.55); }
+  if (scan > 0.0) col *= (1.0 - scan) + scan*pow(abs(sin(uv.y*res.y*3.14159)), 1.5) * 1.25;
+  if (mask > 0.0) { float m = mod(gl_FragCoord.x, 3.0); vec3 mk = vec3(m<1.0?1.0:0.0, m>=1.0&&m<2.0?1.0:0.0, m>=2.0?1.0:0.0); col *= mix(vec3(1.0), 0.75 + mk*0.6, mask); }
+  if (curve > 0.05) { vec2 v = uv*(1.0-uv.yx); col *= clamp(pow(v.x*v.y*18.0, 0.22), 0.0, 1.0); }
   col = mix(col, col*vec3(1.08,1.0,0.86), warm);
-  col += osd * 0.0;
+  if (osd > 0.0) { vec4 o = texture2D(osdMap, vUv); col = mix(col, o.rgb, o.a * osd); }
   gl_FragColor = vec4(col*bright, 1.0);
 }`;
 
-export function makeScreenMaterial({ crt = true, res = [320, 240], warm = 0 } = {}) {
+// Screen looks. "auto" picks one by the TV's era.
+export const TV_FILTERS = {
+  crt: { name: 'CRT (scanlines)', curve: 1, scan: 0.28, mask: 0.15, bleed: 0.6, blur: 0, noise: 0, bright: 1.3 },
+  arcade: { name: 'Arcade CRT (heavy scanlines)', curve: 1.2, scan: 0.5, mask: 0.3, bleed: 0.8, blur: 0, noise: 0, bright: 1.45 },
+  composite: { name: 'Composite / RF (soft, bleeding)', curve: 1, scan: 0.18, mask: 0.08, bleed: 1.8, blur: 1, noise: 0.035, bright: 1.25 },
+  pvm: { name: 'Pro monitor (flat, sharp scanlines)', curve: 0.12, scan: 0.45, mask: 0.1, bleed: 0.2, blur: 0, noise: 0, bright: 1.35 },
+  soft: { name: 'Clean CRT (no scanlines)', curve: 1, scan: 0, mask: 0, bleed: 0.3, blur: 0, noise: 0, bright: 1.1 },
+  clean: { name: 'Clean / LCD (no effects)', curve: 0, scan: 0, mask: 0, bleed: 0, blur: 0, noise: 0, bright: 1.0 },
+};
+export const AUTO_FILTER = { console58: 'composite', portable74: 'composite', wood83: 'crt', black94: 'crt', silver03: 'pvm', panel16: 'clean' };
+export function applyFilter(screen, filterId) {
+  const f = TV_FILTERS[filterId] || TV_FILTERS.crt;
+  const u = screen.material.uniforms;
+  for (const k of ['curve', 'scan', 'mask', 'bleed', 'blur', 'noise', 'bright']) u[k].value = f[k];
+}
+
+export function makeScreenMaterial({ crt = true, res = [320, 240], warm = 0, w = 4, h = 3 } = {}) {
   return new THREE.ShaderMaterial({
     uniforms: {
-      map: { value: blackTex }, mode: { value: 0 }, time: { value: 0 }, curve: { value: crt ? 1 : 0 }, scan: { value: crt ? 1 : 0 },
-      res: { value: new THREE.Vector2(res[0], res[1]) }, bright: { value: crt ? 1.25 : 1.0 }, warm: { value: warm }, fit: { value: 1 },
-      texAspect: { value: new THREE.Vector2(4, 3) }, osd: { value: 0 },
+      map: { value: blackTex }, osdMap: { value: blackTex }, osd: { value: 0 }, mode: { value: 0 }, time: { value: 0 },
+      curve: { value: crt ? 1 : 0 }, scan: { value: crt ? 0.28 : 0 }, mask: { value: crt ? 0.15 : 0 }, bleed: { value: crt ? 0.6 : 0 }, blur: { value: 0 }, noise: { value: 0 },
+      res: { value: new THREE.Vector2(res[0], res[1]) }, bright: { value: crt ? 1.3 : 1.0 }, warm: { value: warm }, fit: { value: 1 },
+      texAspect: { value: new THREE.Vector2(4, 3) }, scrAspect: { value: new THREE.Vector2(w, h) },
     },
     vertexShader: SCREEN_VS, fragmentShader: SCREEN_FS, toneMapped: false,
   });
@@ -156,7 +176,7 @@ function screenMesh(w, h, crt, bulge, matOpts) {
     }
     geo.computeVertexNormals();
   }
-  const m = new THREE.Mesh(geo, makeScreenMaterial({ crt, ...matOpts }));
+  const m = new THREE.Mesh(geo, makeScreenMaterial({ crt, w, h, ...matOpts }));
   m.name = 'screen';
   return m;
 }
@@ -244,7 +264,6 @@ export function makeTV(model) {
     sw = 0.6; sh = 0.45;
     box(0.63, 0.48, 0.01, plastic(0x0c0c0c), -0.06, 0.34, 0.262, g);
     scr = add(screenMesh(sw, sh, true, 0.0, { res: [360, 270] })); scr.position.set(-0.06, 0.34, 0.268);
-    scr.material.uniforms.curve.value = 0.15;
     glass(sw, sh, 0, g, 0.268).position.set(-0.06, 0.34, 0.268);
     box(0.1, 0.4, 0.005, mat(0xffffff, { map: grille('#8a8e94', '#3a3c40') }), 0.33, 0.34, 0.262, g);
     box(0.012, 0.006, 0.004, mat(0x30ff60, { emissive: 0x30ff60, emissiveIntensity: 2 }), 0.33, 0.07, 0.263, g).name = 'led';
@@ -273,6 +292,9 @@ export const CONSOLE_MODELS = {
   mini: { name: 'Card Mini', slot: 'frontcard' },
   handheld: { name: 'Pocket Player Dock', slot: 'top' },
   supergun: { name: 'Arcade Supergun', slot: 'top' },
+  motion: { name: 'Motion Console', slot: 'vdisc' },
+  cube: { name: 'Cube Console', slot: 'disc' },
+  slab2: { name: '128-Bit Slab', slot: 'tray' },
 };
 
 export function makeConsole(style) {
@@ -355,6 +377,39 @@ export function makeConsole(style) {
     power = box(0.02, 0.008, 0.014, plastic(0x8b2c5a), 0.06, 0.053, 0.03, g);
     led = box(0.005, 0.004, 0.005, ledMat(), 0.06, 0.052, 0.055, g);
     slot.position.set(0, 0.06, -0.035); cColor = 0xd8d5cc;
+  } else if (style === 'motion') {
+    // slim upright white console on a clear stand, glowing slot
+    const w = plastic(0xf4f4f2, 0.3);
+    box(0.11, 0.008, 0.2, new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, roughness: 0.1 }), 0, 0.004, 0, g);
+    rbox(0.045, 0.158, 0.215, 0.008, w, 0, 0.087, 0, g);
+    box(0.046, 0.16, 0.004, plastic(0xdedede, 0.4), 0, 0.087, 0.108, g);
+    box(0.006, 0.125, 0.003, plastic(0x111111), 0, 0.095, 0.111, g);
+    const glow = box(0.0045, 0.128, 0.002, mat(0x0a1a30, { emissive: 0x3aa0ff, emissiveIntensity: 0 }), 0.0005, 0.095, 0.1115, g); glow.name = 'led';
+    led = glow;
+    power = box(0.012, 0.012, 0.005, plastic(0xcccccc), 0.012, 0.025, 0.111, g);
+    box(0.012, 0.008, 0.005, plastic(0xcccccc), 0.012, 0.155, 0.111, g);
+    // sensor bar lying in front
+    rbox(0.23, 0.011, 0.016, 0.005, plastic(0x0c0c0c, 0.25), 0, 0.0055, 0.2, g);
+    slot.position.set(0, 0.095, 0.111); cColor = 0xf4f4f2;
+  } else if (style === 'slab2') {
+    const b = plastic(0x141416, 0.35);
+    box(0.3, 0.075, 0.18, b, 0, 0.0375, 0, g);
+    for (let i = 0; i < 7; i++) box(0.3, 0.004, 0.18, plastic(0x0b0b0c), 0, 0.012 + i * 0.009, 0, g).scale.set(1, 1, 1.004);
+    box(0.17, 0.018, 0.004, plastic(0x1d1d20, 0.25), -0.04, 0.05, 0.091, g);
+    box(0.3, 0.012, 0.004, plastic(0x26262a), 0, 0.068, 0.091, g);
+    power = box(0.012, 0.012, 0.004, plastic(0x2a2a2e), 0.1, 0.05, 0.092, g);
+    led = box(0.006, 0.006, 0.003, mat(0x002000, { emissive: 0x30ff60, emissiveIntensity: 0 }), 0.12, 0.05, 0.093, g);
+    for (const x of [-0.1, -0.05]) box(0.035, 0.012, 0.003, plastic(0x050505), x, 0.022, 0.091, g);
+    slot.position.set(-0.04, 0.05, 0.093); cColor = 0x141416;
+  } else if (style === 'cube') {
+    const b = plastic(0x4b3f8a, 0.4);
+    rbox(0.15, 0.11, 0.16, 0.012, b, 0, 0.055, 0, g);
+    const lid = cyl(0.055, 0.055, 0.006, plastic(0x3d3373, 0.35), 0, 0.112, -0.005, g, 40); lid.name = 'lid';
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.008, 8, 20, Math.PI), plastic(0x3d3373)); handle.position.set(0, 0.07, -0.085); handle.rotation.y = Math.PI / 2; handle.rotation.z = Math.PI / 2; handle.rotation.set(0, 0, 0); handle.position.set(0, 0.09, -0.083); g.add(handle);
+    for (let i = 0; i < 4; i++) box(0.02, 0.018, 0.004, plastic(0x222222), -0.045 + i * 0.03, 0.025, 0.081, g);
+    power = cyl(0.009, 0.009, 0.006, plastic(0x2c2560), -0.05, 0.112, 0.06, g, 16);
+    led = box(0.006, 0.004, 0.004, ledMat(), 0.055, 0.025, 0.081, g); led.material = mat(0x002000, { emissive: 0x30ff60, emissiveIntensity: 0 });
+    slot.position.set(0, 0.116, -0.005); cColor = 0x4b3f8a;
   } else { // supergun
     const b = metal(0x1b1b1d, 0.5);
     box(0.3, 0.09, 0.25, b, 0, 0.045, 0, g);
@@ -385,7 +440,14 @@ export function makeGamepad(color = 0x333333) {
 export function makeMediaObject(sys, labelMaterial) {
   const g = new THREE.Group();
   let labelMesh;
-  if (sys.media === 'disc') {
+  if (sys.media === 'dvd') {
+    const [w, h, d] = [0.135, 0.19, 0.014];
+    rbox(w, h, d, 0.004, plastic(sys.cartColor ?? 0xf2f2f2, 0.35), 0, h / 2, 0, g);
+    labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.008, h - 0.008), labelMaterial);
+    labelMesh.position.set(0, h / 2, d / 2 + 0.0006);
+    g.add(labelMesh);
+    g.userData.dims = [w, h, d];
+  } else if (sys.media === 'disc') {
     const [w, h, d] = [0.142, 0.125, 0.01];
     box(w, h, d, new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, roughness: 0.05, transmission: 0.2 }), 0, h / 2, 0, g);
     box(0.007, h, d * 0.98, plastic(0x111111), -w / 2 + 0.0035, h / 2, 0, g);
@@ -656,4 +718,44 @@ export function makeLamp() {
   shade.castShadow = false;
   const l = new THREE.PointLight(0xffc787, 6, 7, 1.6); l.position.set(0, 1.5, 0); l.castShadow = true; l.shadow.mapSize.set(1024, 1024); l.shadow.bias = -0.002; g.add(l);
   return g;
+}
+
+export function makeMotionRemote(withNunchuk = false) {
+  const g = new THREE.Group();
+  const w = plastic(0xf6f6f4, 0.3);
+  rbox(0.036, 0.03, 0.148, 0.012, w, 0, 0.015, 0, g);
+  const gr = plastic(0x9a9a9a, 0.4);
+  box(0.016, 0.004, 0.005, gr, 0, 0.031, -0.045, g); box(0.005, 0.004, 0.016, gr, 0, 0.031, -0.045, g);
+  cyl(0.008, 0.008, 0.004, plastic(0xe8e8e8, 0.25), 0, 0.031, -0.018, g, 20);
+  for (const z of [0.01, 0.03]) box(0.006, 0.003, 0.006, gr, 0, 0.031, z, g);
+  for (const z of [0.045, 0.058]) cyl(0.0045, 0.0045, 0.003, plastic(0xe8e8e8), 0, 0.031, z, g, 14);
+  box(0.03, 0.022, 0.003, plastic(0x0c0c0c, 0.15), 0, 0.015, -0.0745, g);
+  for (let i = 0; i < 4; i++) box(0.003, 0.002, 0.002, mat(0x203050, { emissive: 0x3aa0ff, emissiveIntensity: i === 0 ? 1.5 : 0 }), -0.009 + i * 0.006, 0.0305, 0.066, g);
+  if (withNunchuk) {
+    const n = new THREE.Group(); n.position.set(0.11, 0, 0.03); n.rotation.y = 0.3; g.add(n);
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.02, 0.06, 6, 16), w); body.rotation.x = Math.PI / 2; body.position.y = 0.021; body.scale.set(1, 1, 0.9); n.add(body);
+    cyl(0.009, 0.009, 0.008, plastic(0x777777), 0, 0.044, -0.03, n, 16);
+    const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(0, 0.02, 0.07), new THREE.Vector3(-0.02, 0.006, 0.11), new THREE.Vector3(-0.09, 0.004, 0.1), new THREE.Vector3(-0.11, 0.012, 0.03)]);
+    const cable = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.0025, 6), plastic(0xeeeeee)); n.add(cable);
+  }
+  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+
+// channel number / input name overlay drawn onto the screen
+export function makeOSD() {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 384;
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const draw = (big, small) => {
+    const g = c.getContext('2d'); g.clearRect(0, 0, 512, 384);
+    g.font = 'bold 54px "Courier New", monospace'; g.textAlign = 'right'; g.textBaseline = 'top';
+    g.fillStyle = 'rgba(0,0,0,.6)'; g.fillText(big, 484, 32); g.fillStyle = '#4dff6a'; g.fillText(big, 480, 28);
+    if (small) {
+      g.font = 'bold 26px "Courier New", monospace'; g.textAlign = 'left'; g.textBaseline = 'bottom';
+      const sm = small.length > 30 ? small.slice(0, 29) + '…' : small;
+      g.fillStyle = 'rgba(0,0,0,.6)'; g.fillText(sm, 34, 354); g.fillStyle = '#ffffff'; g.fillText(sm, 30, 350);
+    }
+    t.needsUpdate = true;
+  };
+  return { texture: t, draw };
 }

@@ -29,6 +29,10 @@ export const SYSTEMS = {
   coleco: { label: 'Vision Console', aliases: ['coleco', 'colecovision', 'coleco - colecovision'], ext: ['col'], core: 'coleco', thumbs: 'Coleco - ColecoVision', media: 'cart', cart: [0.085, 0.1, 0.02], cartColor: 0x111111, console: 'woodgrain', year: 1982 },
   jaguar: { label: '64-Bit Cat', aliases: ['jaguar', 'atari jaguar', 'atari - jaguar'], ext: ['j64', 'jag'], core: 'jaguar', thumbs: 'Atari - Jaguar', media: 'cart', cart: [0.12, 0.09, 0.02], cartColor: 0x111111, console: 'tri64', year: 1993 },
   '3do': { label: 'Interactive Multiplayer', aliases: ['3do', 'the 3do company - 3do'], ext: ['cue', 'chd', 'iso'], core: '3do', thumbs: 'The 3DO Company - 3DO', media: 'disc', console: 'discbox', year: 1993 },
+  wii: { label: 'Motion Console (Wii)', aliases: ['wii', 'nintendo wii', 'nintendo - wii', 'revolution'], ext: ['wbfs', 'rvz', 'wia', 'ciso', 'gcz', 'wad', 'iso'], core: null, nativeOnly: true, thumbs: 'Nintendo - Wii', media: 'dvd', cartColor: 0xf2f2f2, console: 'motion', year: 2006 },
+  gc: { label: 'Cube Console (GameCube)', aliases: ['gc', 'gcn', 'ngc', 'gamecube', 'game cube', 'nintendo gamecube', 'nintendo - gamecube'], ext: ['gcm', 'rvz', 'ciso', 'gcz', 'iso'], core: null, nativeOnly: true, thumbs: 'Nintendo - GameCube', media: 'dvd', cartColor: 0x151515, console: 'cube', year: 2001 },
+  ps2: { label: '128-Bit Slab (PS2)', aliases: ['ps2', 'playstation 2', 'sony - playstation 2'], ext: ['iso', 'chd', 'cso', 'bin', 'cue'], core: null, nativeOnly: true, thumbs: 'Sony - PlayStation 2', media: 'dvd', cartColor: 0x111111, console: 'slab2', year: 2000 },
+  psp: { label: 'Portable Disc Handheld (PSP)', aliases: ['psp', 'playstation portable', 'sony - playstation portable'], ext: ['iso', 'cso', 'pbp', 'chd'], core: null, nativeOnly: true, thumbs: 'Sony - PlayStation Portable', media: 'card', cart: [0.065, 0.065, 0.006], cartColor: 0x1a1a1a, console: 'handheld', year: 2004 },
   arcade: { label: 'Arcade Supergun', aliases: ['arcade', 'mame', 'fbneo', 'fba', 'neogeo', 'neo geo', 'cps1', 'cps2', 'fbneo - arcade games'], ext: ['zip', '7z'], core: 'arcade', thumbs: 'FBNeo - Arcade Games', media: 'board', cart: [0.2, 0.14, 0.025], cartColor: 0x1f5a2a, console: 'supergun', year: 1990 },
 };
 
@@ -48,6 +52,6 @@ export function systemForExt(e) {
 // Which systems a given console model accepts.
 export function consoleAccepts(consoleSystem, gameSystem) {
   if (consoleSystem === gameSystem) return true;
-  const family = [['gb', 'gbc', 'gba'], ['genesis', 's32x'], ['psx']];
+  const family = [['gb', 'gbc', 'gba'], ['genesis', 's32x'], ['psx'], ['gc', 'wii']];
   return family.some((f) => f.includes(consoleSystem) && f.includes(gameSystem) && f.indexOf(consoleSystem) >= f.indexOf(gameSystem));
 }

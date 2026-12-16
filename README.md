@@ -12,27 +12,36 @@ A browser-based retro game room for macOS, inspired by EmuVR: walk around a den 
    curl -fsSL https://raw.githubusercontent.com/satanicgoomba-cloud/retroden/main/helper/install.sh | bash
    ```
    It runs at login and pulls updates from this repo every 30 minutes.
-3. Fill your Drive folder `My Drive/RetroDen/` (same layout as EmuVR):
+3. Fill your Drive folder `My Drive/RetroDen/` (same idea as EmuVR):
    ```
-   RetroDen/Games/NES/Some Game (USA).nes
-   RetroDen/Games/SNES/…  N64/  Genesis/  PS1/  GBA/  Atari 2600/  Arcade/ …
-   RetroDen/TV/<Channel Name>/<videos>          ← every folder is a TV channel
-   RetroDen/Custom/Labels/<System>/<rom name>.png  ← custom cartridge labels
-   RetroDen/Custom/Posters/*.png
-   RetroDen/Custom/Misc/wallpaper.png, floor.png
+   RetroDen/ROMs/NES/Some Game (USA).nes
+   RetroDen/ROMs/SNES/…  N64/  Genesis/  PS1/  PS2/  PSP/  GBA/  Wii/  GameCube/  Arcade/ …
+   RetroDen/Channels/<Channel Name>/<videos>         ← a Live TV channel from your own videos
+   RetroDen/Channels/<Channel Name>.txt              ← a Live TV channel of archive.org links, one per line
+   RetroDen/Shows/<Show Name>/<episodes>             ← on-demand shows (resume where you left off)
+   RetroDen/Custom/Labels/<System>/<rom name>.png    ← custom cartridge labels
+   RetroDen/Custom/Posters/*.png, Custom/Misc/wallpaper.png, floor.png
    ```
    Cartridge labels come from your Custom/Labels first, then libretro box art by ROM name (No-Intro naming), then a generated label.
+
+## Live TV
+Every channel is a looping schedule computed from the clock, so it's always "on air" with no server: flip to a channel and you land mid-show, and every TV agrees on what's playing. Six Internet Archive channels come preinstalled (cartoons, classic TV, commercials, movies, silent films, Prelinger). Add your own in Tab → Live TV with archive.org links, item ids, `collection:<id>` or `search:<words>`. Archive video streams through the local helper (archive.org's file servers don't allow it to be drawn onto a 3D screen directly).
 
 ## Controls
 WASD move · mouse look · Shift run · C crouch · **Click** pick up / place / insert / press · **E** use (power, sit at a TV, slide a record out) · **G** grab TVs/consoles/turntable · **R** rotate · **Q** put back · **[ ]** change channel · **Tab** menu · **Esc** stand up.
 
 ## Games
+- **Wii / GameCube / PS2 / PSP** always run natively: Wii/GameCube in Dolphin.app if installed (real Wii Remotes over Bluetooth), otherwise RetroArch's Dolphin core; PS2 via PCSX2 core; PSP via PPSSPP core.
+- **Offline:** Tab → Games → *Save offline* keeps a ROM in browser storage so it loads instantly; games under 128 MB are kept automatically after the first play.
 - **Browser cores (default):** RetroArch's libretro cores (via EmulatorJS) run inside the page, one per console, so every TV can show a live game at once. Keyboard or gamepad; only the console you're sitting at gets input.
 - **Native RetroArch:** Settings → *Run games with* → Native. The helper launches `/Applications/RetroArch.app` with your installed cores and the room captures its window onto the TV.
 - Some systems need BIOS files (Sega CD, Saturn, PS1 for best compatibility).
 
 ## Records (Spotify)
 Needs Spotify Premium. Create an app at developer.spotify.com/dashboard, add the Redirect URI shown in Settings, enable Web API + Web Playback SDK, paste the Client ID in Settings → Spotify, then connect in the Records tab. Press a single, album, playlist or a queue "mixtape" (its cover is a collage of every song). Slide the record out (E), put it on the turntable, drop the needle, start the platter.
+
+## Screens & sound
+Pause (Esc) or Settings: TV look (Auto by era, CRT scanlines, arcade, composite/RF, pro monitor, clean CRT, clean LCD; each TV can override in Tab → TVs), TV sound (3D, proximity, whole room), vinyl sound (proximity by default, or whole room) and the sound radius. Spotify audio can only be faded by distance, not panned left/right.
 
 ## Video formats
 mp4/m4v/mov/webm play directly. mkv/avi/wmv/ts etc. are remuxed or transcoded on the fly by the helper (needs `ffmpeg`: `brew install ffmpeg`).

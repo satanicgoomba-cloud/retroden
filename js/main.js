@@ -4,9 +4,10 @@ import * as M from './models.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture } from './emu.js';
 import * as SP from './spotify.js';
+import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 
 const $ = (s) => document.querySelector(s);
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 // ============================================================ helper (local Drive bridge)
 const helper = {
@@ -16,7 +17,7 @@ const helper = {
   async post(p, b) { const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json(); },
   file(root, path) { return `${this.base}/file?root=${root}&path=${encodeURIComponent(path)}`; },
 };
-const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1 }, JSON.parse(localStorage.getItem('retroden.settings') || '{}'));
+const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1, tvFilter: 'auto', tvAudio: 'spatial', tvRadius: 7, vinylAudio: 'proximity', vinylRadius: 6, autoCacheRoms: true }, JSON.parse(localStorage.getItem('retroden.settings') || '{}'));
 const saveSettings = () => localStorage.setItem('retroden.settings', JSON.stringify(settings));
 
 // ============================================================ toasts / hint
@@ -124,85 +125,189 @@ async function buildRoom() {
   const stand = M.box(0.32, 0.015, 0.06, M.mat(0x222222), 0, 0, 0); at(stand, 2.12, 0.627, 3.33, 0); scene.add(stand);
 }
 
-// ============================================================ TVs
+// ============================================================ TVs, Live TV, on-demand shows
 const tvs = [];
 const SOURCE_AV = 'av', SOURCE_OFF = 'off', SOURCE_CAPTURE = 'capture';
+let shows = [];      // { name, kind: 'drive'|'ia', items: [{ title, url, duration, source }] }
+let lastTV = null;   // the TV you last looked at (menu "Watch" buttons tune this one)
+const progress = JSON.parse(localStorage.getItem('retroden.progress') || '{}');
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+const baseName = (p) => p.split('/').pop().replace(/\.[^.]+$/, '');
+const extOf = (p) => (p.split('?')[0].split('.').pop() || '').toLowerCase();
+const NEEDS_TRANSCODE = new Set(['mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', '3gp']);
+
+function itemUrl(item, startAt = 0) {
+  if (item.source === 'ia') return helper.ok ? `${helper.base}/proxy?url=${encodeURIComponent(item.url)}` : item.url;
+  if (NEEDS_TRANSCODE.has(item.ext) && startAt > 1) return item.url + '&t=' + Math.floor(startAt);
+  return item.url;
+}
 
 function createTV(model, key) {
   const m = M.makeTV(model);
-  const tv = { kind: 'tv', key: key || `tv:${model}:${Date.now()}`, model, group: m.group, m, source: SOURCE_AV, chIdx: 0, video: null, videoTex: null, staticUntil: 0, capture: null };
+  const tv = { kind: 'tv', key: key || `tv:${model}:${Date.now()}`, model, group: m.group, m, source: SOURCE_AV, filter: 'default', video: null, videoTex: null, staticUntil: 0, capture: null, osd: M.makeOSD(), osdUntil: 0 };
+  m.screen.material.uniforms.osdMap.value = tv.osd.texture;
+  applyTVFilter(tv);
   tv.light = new THREE.PointLight(0x9fb8ff, 0, 3.2, 1.8);
   tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
   m.group.add(tv.light);
   tvs.push(tv);
   return registerItem(tv);
 }
-
-function tvSources(tv) {
-  return [SOURCE_OFF, SOURCE_AV, ...channels.map((c, i) => 'ch:' + i), SOURCE_CAPTURE];
+function filterFor(tv) {
+  const f = tv.filter && tv.filter !== 'default' ? tv.filter : settings.tvFilter;
+  return f === 'auto' ? M.AUTO_FILTER[tv.model] : f;
 }
+function applyTVFilter(tv) { M.applyFilter(tv.m.screen, filterFor(tv)); }
+
+const chNum = (i) => String(i + 2).padStart(2, '0'); // channels start at 02, like old sets
+function tvSources() { return [SOURCE_OFF, SOURCE_AV, ...channels.map((c, i) => 'ch:' + i)]; }
 function sourceLabel(src) {
   if (src === SOURCE_OFF) return 'Off';
   if (src === SOURCE_AV) return 'AV (console)';
   if (src === SOURCE_CAPTURE) return 'Window capture';
-  const c = channels[+src.slice(3)]; return c ? 'CH ' + (+src.slice(3) + 1) + ' · ' + c.name : 'No channel';
+  if (src.startsWith('show:')) { const s = shows[+src.slice(5)]; return s ? 'On demand · ' + s.name : 'Show'; }
+  const i = +src.slice(3), c = channels[i];
+  return c ? `CH ${chNum(i)} · ${c.name}` : 'No channel';
 }
+function showOSD(tv, big, small) { tv.osd.draw(big, small); tv.osdUntil = performance.now() + 3200; }
 
 function setTVSource(tv, src, opts = {}) {
   if (tv.source === src && !opts.force) return;
   if (tv.capture && src !== SOURCE_CAPTURE) { tv.capture.stop(); tv.capture = null; }
-  tv.source = src; tv.staticUntil = performance.now() + 350;
-  if (src.startsWith('ch:')) playChannel(tv, +src.slice(3), opts.file);
-  else if (tv.video) { tv.video.pause(); }
+  saveShowProgress(tv);
+  tv.source = src; tv.staticUntil = performance.now() + 350; tv.waiting = false;
+  if (src.startsWith('ch:')) { tuneLive(tv); const c = channels[+src.slice(3)]; showOSD(tv, 'CH ' + chNum(+src.slice(3)), c?.name); }
+  else if (src.startsWith('show:')) playShow(tv, +src.slice(5), opts.episode);
+  else {
+    if (tv.video) { tv.video.pause(); tv.video.removeAttribute('src'); tv.video.load(); }
+    if (src === SOURCE_AV) { const c = consolesFor(tv).find((x) => x.on) || consolesFor(tv)[0]; showOSD(tv, 'AV', c ? c.m.name : 'no console'); }
+  }
   if (src === SOURCE_CAPTURE && !tv.capture) {
-    captureWindowTexture().then((c) => { tv.capture = c; c.stream.getVideoTracks()[0].onended = () => { if (tv.capture === c) { tv.capture = null; } }; })
+    captureWindowTexture().then((c) => { tv.capture = c; c.stream.getVideoTracks()[0].onended = () => { if (tv.capture === c) tv.capture = null; }; })
       .catch(() => toast('Window capture cancelled', true));
   }
   markDirty();
 }
 function cycleChannel(tv, dir) {
-  const list = tvSources(tv);
-  const i = list.indexOf(tv.source);
-  let n = list[(i + dir + list.length) % list.length];
-  if (n === SOURCE_CAPTURE) n = list[(list.indexOf(n) + dir + list.length) % list.length];
-  setTVSource(tv, n);
-  toast(tv.m.name + ': ' + sourceLabel(n), false, 1600);
+  const list = tvSources();
+  let i = list.indexOf(tv.source); if (i < 0) i = 1;
+  setTVSource(tv, list[(i + dir + list.length) % list.length]);
 }
 
 function ensureVideo(tv) {
   if (tv.video) return tv.video;
   const v = document.createElement('video');
-  v.crossOrigin = 'anonymous'; v.playsInline = true; v.preload = 'auto'; v.muted = !userInteracted;
-  v.addEventListener('ended', () => nextEpisode(tv, 1));
-  v.addEventListener('error', () => { if (tv.source.startsWith('ch:')) setTimeout(() => nextEpisode(tv, 1), 800); });
+  v.crossOrigin = 'anonymous'; v.playsInline = true; v.preload = 'auto';
+  v.addEventListener('ended', () => onVideoEnded(tv, false));
+  v.addEventListener('error', () => { if (v.getAttribute('src')) setTimeout(() => onVideoEnded(tv, true), 1200); });
   tv.video = v;
   tv.videoTex = new THREE.VideoTexture(v); tv.videoTex.colorSpace = THREE.SRGBColorSpace;
   return v;
 }
-function playChannel(tv, ci, file) {
-  const ch = channels[ci]; if (!ch || !ch.files.length) return;
-  const v = ensureVideo(tv);
-  tv.chIdx = ci;
-  tv.fileIdx = file != null ? ch.files.indexOf(file) : Math.floor(Math.random() * ch.files.length);
-  if (tv.fileIdx < 0) tv.fileIdx = 0;
-  loadEpisode(tv, file == null);
+function connectAudio(tv) {
+  if (tv.audio || !tv.video || !userInteracted) return;
+  try {
+    const ctx = ensureAudio();
+    const src = ctx.createMediaElementSource(tv.video);
+    const gain = ctx.createGain(), pan = ctx.createStereoPanner();
+    src.connect(gain).connect(pan).connect(ctx.destination);
+    tv.audio = { gain, pan };
+  } catch (e) { tv.audio = null; }
 }
-function loadEpisode(tv, randomStart) {
-  const ch = channels[tv.chIdx]; const f = ch.files[tv.fileIdx];
-  const v = tv.video;
-  v.src = helper.file('tv', f);
-  tv.nowPlaying = f.split('/').pop().replace(/\.[^.]+$/, '');
+function setVideo(tv, item, startAt) {
+  const v = ensureVideo(tv);
+  const url = itemUrl(item, startAt);
+  const seek = url.includes('&t=') ? 0 : startAt;
+  tv.currentItem = item; tv.nowPlaying = item.title;
+  v.src = url;
   v.onloadedmetadata = () => {
-    if (randomStart && isFinite(v.duration) && v.duration > 120) v.currentTime = v.duration * (0.05 + Math.random() * 0.55);
+    if (seek > 1 && isFinite(v.duration)) v.currentTime = Math.min(seek, Math.max(0, v.duration - 3));
     v.play().catch(() => {});
   };
 }
-function nextEpisode(tv, dir) {
-  const ch = channels[tv.chIdx]; if (!ch) return;
-  tv.fileIdx = (tv.fileIdx + dir + ch.files.length) % ch.files.length;
-  tv.staticUntil = performance.now() + 250;
-  loadEpisode(tv, false);
+
+// ---- live channels: position comes from the clock, so no server has to keep "broadcasting"
+function tuneLive(tv) {
+  const ci = +tv.source.slice(3), ch = channels[ci];
+  if (!ch) return;
+  const ok = ch.items.filter((i) => !i.bad);
+  if (ch.kind === 'ia' && !helper.ok) { tv.waiting = true; return; }
+  if (!ok.length) {
+    tv.waiting = true;
+    if (tv.video) tv.video.pause();
+    if (ch.kind === 'ia' && !ch.loading) loadIAChannel(ch);
+    return;
+  }
+  tv.waiting = false;
+  const slot = liveSlot({ name: ch.name, items: ok });
+  setVideo(tv, slot.item, slot.offset);
 }
+function onVideoEnded(tv, error) {
+  if (error && tv.currentItem) tv.currentItem.bad = true;
+  if (tv.source.startsWith('ch:')) tuneLive(tv);
+  else if (tv.source.startsWith('show:')) nextEpisode(tv, 1, !error);
+}
+
+// ---- on-demand shows (Drive Shows folder + Internet Archive)
+async function playShow(tv, si, ep) {
+  const sh = shows[si]; if (!sh) return;
+  if (!sh.items.length && sh.kind === 'ia') {
+    tv.waiting = true; showOSD(tv, '…', 'Loading ' + sh.name);
+    sh.items = await resolveSources(sh.sources, { perSearch: 60 });
+    tv.waiting = false;
+    if (tv.source !== 'show:' + si) return;
+  }
+  if (!sh.items.length) return;
+  if (ep == null) ep = Math.max(0, sh.items.findIndex((i) => i.url === progress['show:' + sh.name]));
+  tv.epIdx = Math.min(ep, sh.items.length - 1);
+  const item = sh.items[tv.epIdx];
+  setVideo(tv, item, progress[item.url] || 0);
+  showOSD(tv, '▶', `${sh.name} · ${item.title}`);
+}
+function nextEpisode(tv, dir, finished) {
+  if (!tv.source.startsWith('show:')) return;
+  const si = +tv.source.slice(5), sh = shows[si];
+  if (finished && tv.currentItem) delete progress[tv.currentItem.url];
+  let ep = (tv.epIdx ?? 0) + dir;
+  if (ep < 0 || ep >= sh.items.length) ep = (ep + sh.items.length) % sh.items.length;
+  if (tv.currentItem) progress[tv.currentItem.url] = finished ? 0 : progress[tv.currentItem.url];
+  playShow(tv, si, ep);
+}
+function saveShowProgress(tv) {
+  if (!tv.source?.startsWith('show:') || !tv.video || !tv.currentItem) return;
+  const sh = shows[+tv.source.slice(5)];
+  progress[tv.currentItem.url] = tv.video.currentTime > 30 && tv.video.currentTime < (tv.video.duration || 1e9) - 60 ? tv.video.currentTime : 0;
+  if (sh) progress['show:' + sh.name] = tv.currentItem.url;
+  localStorage.setItem('retroden.progress', JSON.stringify(progress));
+}
+setInterval(() => tvs.forEach(saveShowProgress), 10000);
+
+// ---- channel list
+async function loadIAChannel(ch) {
+  ch.loading = true;
+  try { ch.items = await resolveSources(ch.sources); } catch { ch.items = []; }
+  ch.loading = false;
+  const ci = channels.indexOf(ch);
+  for (const tv of tvs) if (tv.source === 'ch:' + ci && tv.waiting) tuneLive(tv);
+  if (!$('#menu').hidden && activeTab() === 'live') renderLive();
+}
+function buildChannels(driveChannels, driveShows) {
+  channels = [];
+  for (const c of driveChannels) {
+    if (c.files) channels.push({ name: c.name, kind: 'drive', items: c.files.map((f) => { const p = typeof f === 'string' ? f : f.path; return { title: baseName(p), url: helper.file('tv', p), duration: f.duration || null, ext: extOf(p), source: 'drive' }; }) });
+    else if (c.sources) channels.push({ name: c.name, kind: 'ia', sources: c.sources, items: [], fromDrive: true });
+  }
+  if (!Array.isArray(settings.iaChannels)) { settings.iaChannels = IA_PRESETS.map((p) => ({ ...p })); saveSettings(); }
+  for (const c of settings.iaChannels) channels.push({ name: c.name, kind: 'ia', sources: c.sources, items: [], custom: true });
+  shows = driveShows.map((s) => ({ name: s.name, kind: 'drive', items: s.episodes.map((p) => ({ title: baseName(p), url: helper.file('shows', p), ext: extOf(p), source: 'drive' })) }));
+  for (const s of settings.iaShows || []) shows.push({ name: s.name, kind: 'ia', sources: s.sources, items: [], custom: true });
+}
+async function loadAllIA() { for (const ch of channels) if (ch.kind === 'ia' && !ch.items.length && !ch.loading) await loadIAChannel(ch); }
 
 function consolesFor(tv) { return items.filter((i) => i.kind === 'console' && i.linkedTV === tv); }
 function linkConsole(c) {
@@ -212,10 +317,14 @@ function linkConsole(c) {
   c.linkedTV = best;
 }
 
+const _camInv = new THREE.Quaternion(), _rel = new THREE.Vector3();
+function falloff(d, radius) { return Math.pow(Math.max(0, Math.min(1, 1 - (d - 1) / Math.max(0.5, radius - 1))), 1.4); }
+
 function updateTV(tv, now, camPos) {
   const u = tv.m.screen.material.uniforms;
   u.time.value = now / 1000;
   let mode = 0, tex = null, aspect = 4 / 3;
+  const isVideo = tv.source.startsWith('ch:') || tv.source.startsWith('show:');
   if (tv.source === SOURCE_OFF) mode = 0;
   else if (now < tv.staticUntil) mode = 1;
   else if (tv.source === SOURCE_AV) {
@@ -226,19 +335,32 @@ function updateTV(tv, now, camPos) {
     else mode = tv.m.crt && tv.model !== 'silver03' ? 1 : 3;
   } else if (tv.source === SOURCE_CAPTURE) {
     if (tv.capture) { tex = tv.capture.texture; mode = 2; aspect = tv.capture.video.videoWidth / tv.capture.video.videoHeight || 16 / 9; } else mode = 3;
-  } else if (tv.video) {
-    if (tv.video.readyState >= 2) { tex = tv.videoTex; mode = 2; aspect = tv.video.videoWidth / tv.video.videoHeight || 4 / 3; } else mode = 1;
-  }
+  } else if (tv.video && !tv.waiting && tv.video.readyState >= 2) { tex = tv.videoTex; mode = 2; aspect = tv.video.videoWidth / tv.video.videoHeight || 4 / 3; }
+  else mode = 1;
   u.mode.value = mode;
   if (tex) { u.map.value = tex; u.texAspect.value.set(aspect, 1); }
+  u.osd.value = now < tv.osdUntil && tv.source !== SOURCE_OFF ? 1 : 0;
   tv.light.intensity = mode === 0 ? 0 : mode === 1 ? 0.35 : 0.7;
-  // spatial-ish volume
+
+  // sound: spatial (falloff + left/right), proximity (falloff), or whole room
   const pos = tv.group.getWorldPosition(_v1);
   const d = pos.distanceTo(camPos);
-  const vol = sit && sit.tv === tv ? 1 : Math.max(0, Math.min(1, 1.15 - d / 6)) * (sit ? 0.25 : 1);
-  if (tv.video && tv.source.startsWith('ch:')) { tv.video.volume = vol; tv.video.muted = !userInteracted; }
-  if (tv.source === SOURCE_AV) for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(vol);
-  if (tv.source !== SOURCE_AV) for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(0);
+  let vol = settings.tvAudio === 'room' ? 1 : falloff(d, settings.tvRadius);
+  if (sit) vol = sit.tv === tv ? 1 : vol * 0.2;
+  let pan = 0;
+  if (settings.tvAudio === 'spatial' && !(sit && sit.tv === tv)) {
+    _rel.copy(pos).sub(camPos).applyQuaternion(_camInv.copy(camera.quaternion).invert());
+    pan = Math.max(-1, Math.min(1, _rel.x / Math.max(0.6, _rel.length()))) * 0.85;
+  }
+  if (tv.video && isVideo) {
+    connectAudio(tv);
+    if (tv.audio) {
+      tv.video.muted = false; tv.video.volume = 1;
+      tv.audio.gain.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.08);
+      tv.audio.pan.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.08);
+    } else { tv.video.volume = vol; tv.video.muted = !userInteracted; }
+  }
+  for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(tv.source === SOURCE_AV ? vol : 0);
 }
 
 // ============================================================ consoles
@@ -246,8 +368,13 @@ let consoleSeq = 0;
 function createConsole(system, key) {
   const sys = SYSTEMS[system];
   const m = M.makeConsole(sys.console);
-  const pad = M.makeGamepad(m.color);
-  pad.position.set(0.1, 0, m.group.children.length ? 0.22 : 0.2); pad.rotation.y = -0.3; m.group.add(pad);
+  if (sys.console === 'motion') {
+    const r1 = M.makeMotionRemote(true); r1.position.set(0.1, 0, 0.27); r1.rotation.y = -0.2; m.group.add(r1);
+    const r2 = M.makeMotionRemote(false); r2.position.set(0.17, 0, 0.27); r2.rotation.y = -0.1; m.group.add(r2);
+  } else {
+    const pad = M.makeGamepad(m.color);
+    pad.position.set(0.1, 0, 0.22); pad.rotation.y = -0.3; m.group.add(pad);
+  }
   const c = { kind: 'console', key: key || `console:${system}:${++consoleSeq}:${Date.now() % 100000}`, system, group: m.group, m, cart: null, on: false, emu: null, native: null, linkedTV: null };
   return registerItem(c);
 }
@@ -256,9 +383,11 @@ function insertCart(con, cart) {
   if (con.cart) ejectCart(con, false);
   con.cart = cart; cart.inConsole = con;
   const sys = SYSTEMS[cart.system];
-  if (con.m.slotType === 'disc') {
+  if (con.m.slotType === 'disc' || con.m.slotType === 'vdisc' || con.m.slotType === 'tray') {
     cart.group.visible = false;
     cart.discMesh = M.makeDiscInTray(cart.labelMesh.material);
+    if (con.m.slotType === 'vdisc') { cart.discMesh.rotation.z = Math.PI / 2; cart.discMesh.position.z = -0.036; }
+    if (con.m.slotType === 'tray') { cart.discMesh.position.set(0, 0, 0.045); cart.discMesh.scale.setScalar(0.9); }
     con.m.slot.add(cart.discMesh);
     scene.add(cart.group);
   } else {
@@ -293,16 +422,19 @@ async function powerConsole(con, on) {
     const tv = con.linkedTV;
     if (tv && tv.source !== SOURCE_AV) setTVSource(tv, SOURCE_AV);
     const g = con.cart.game, sys = SYSTEMS[con.cart.system];
-    if (settings.emuMode === 'native' && g.file) {
+    if (settings.emuMode === 'native' || sys.nativeOnly) {
+      if (!g.file || !helper.ok) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
       if (!r.ok) { toast(r.error || 'Could not launch RetroArch', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       toast(`RetroArch started (${r.core}). Choose the RetroArch window to show it on the TV.`, false, 7000);
       try { con.native = await captureWindowTexture(); } catch { toast('No window selected. RetroArch is still running in its own window.', true); }
     } else {
+      const romUrl = await romSource(g);
+      if (!con.on) return;
       con.emu = new EmuInstance({
-        core: sys.core, romUrl: g.url, name: `${con.cart.system}-${g.name}`,
+        core: sys.core, romUrl, name: `${con.cart.system}-${g.name}`,
         onExit: () => exitSit(),
-        onStart: () => { if (sit && sit.console === con) con.emu.setActive(true); },
+        onStart: () => { if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) autoCache(g); },
       });
     }
   } else {
@@ -424,6 +556,46 @@ function addSpine(cart) {
   cart.group.add(sp);
 }
 
+// ============================================================ offline ROM cache (browser storage)
+const ROMCACHE = 'retroden-roms-v1';
+const offline = new Set(JSON.parse(localStorage.getItem('retroden.offline') || '[]'));
+const saveOfflineList = () => localStorage.setItem('retroden.offline', JSON.stringify([...offline]));
+const romKey = (g) => 'https://retroden.invalid/rom/' + encodeURIComponent(g.file);
+async function romSource(g) {
+  if (!g.file || !('caches' in window)) return g.url;
+  try { const r = await (await caches.open(ROMCACHE)).match(romKey(g)); if (r) return URL.createObjectURL(await r.blob()); } catch {}
+  return g.url;
+}
+const downloading = new Map();
+async function saveOffline(g, quiet) {
+  if (!g.file || offline.has(g.file) || downloading.has(g.file)) return;
+  downloading.set(g.file, 0);
+  try {
+    const r = await fetch(g.url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const total = +r.headers.get('content-length') || 0;
+    const reader = r.body.getReader(); const chunks = []; let got = 0;
+    for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); got += value.length; downloading.set(g.file, total ? got / total : 0); if (!quiet && activeTab() === 'library' && !$('#menu').hidden) renderLibraryProgress(); }
+    await (await caches.open(ROMCACHE)).put(romKey(g), new Response(new Blob(chunks), { headers: { 'Content-Type': 'application/octet-stream' } }));
+    offline.add(g.file); saveOfflineList();
+    navigator.storage?.persist?.();
+    if (!quiet) toast(`${g.name} saved for offline play.`);
+  } catch (e) { if (!quiet) toast(`Couldn't save ${g.name}: ${e.message}`, true); }
+  downloading.delete(g.file);
+  if (!$('#menu').hidden && activeTab() === 'library') renderLibrary();
+}
+async function removeOffline(g) {
+  try { await (await caches.open(ROMCACHE)).delete(romKey(g)); } catch {}
+  offline.delete(g.file); saveOfflineList();
+}
+async function autoCache(g) {
+  if (!g.file || offline.has(g.file)) return;
+  try { const h = await fetch(g.url, { method: 'HEAD' }); if (+h.headers.get('content-length') <= 128 * 1024 * 1024) saveOffline(g, true); } catch {}
+}
+function renderLibraryProgress() {
+  for (const [file, p] of downloading) { const el = document.querySelector(`[data-prog="${CSS.escape(file)}"]`); if (el) el.textContent = Math.round(p * 100) + '%'; }
+}
+
 // ============================================================ records
 let recordSeq = 0;
 function coverCanvas(rec, imgs) {
@@ -514,7 +686,7 @@ async function updateTurntable(dt) {
       SP.playRecord(t.record.rec, fresh).catch((e) => toast('Spotify: ' + e.message, true, 6000));
     } else SP.pause();
   }
-  if (t.playing) { const d = t.group.getWorldPosition(_v1).distanceTo(camera.position); SP.setVolume(Math.max(0.05, Math.min(1, 1.25 - d / 7))); }
+  if (t.playing) { const d = t.group.getWorldPosition(_v1).distanceTo(camera.position); SP.setVolume(settings.vinylAudio === 'room' ? 1 : falloff(d, settings.vinylRadius)); }
 }
 
 // ============================================================ holding / placing
@@ -594,7 +766,8 @@ function actionsFor(t) {
     A.g = ['Move console', () => { if (it.on) powerConsole(it, false); hold(it); }];
     A.title = name + (it.linkedTV ? ` → ${it.linkedTV.m.name}` : ' (no TV nearby)');
   } else if (it.kind === 'tv') {
-    A.title = it.m.name + ' · ' + sourceLabel(it.source) + (it.source.startsWith('ch:') && it.nowPlaying ? ' · ' + it.nowPlaying : '');
+    lastTV = it;
+    A.title = it.m.name + ' · ' + sourceLabel(it.source) + ((it.source.startsWith('ch:') || it.source.startsWith('show:')) && it.nowPlaying && !it.waiting ? ' · ' + it.nowPlaying : '');
     const con = consolesFor(it).find((c) => c.on);
     if (it.source === SOURCE_AV && con) A.e = A.click = ['Sit and play ' + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
     else if (it.source !== SOURCE_OFF) A.e = A.click = ['Sit and watch', () => enterSit(it, 'watch')];
@@ -659,7 +832,7 @@ function enterSit(tv, kind) {
   const hud = $('#sit-hud'); hud.hidden = false;
   hud.textContent = kind === 'play'
     ? `Playing ${con?.cart?.game.name || ''} · keyboard or gamepad · Esc / F1 / Select+Start to stand up`
-    : `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev · [ ] channel · Esc stand up`;
+    : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
   if (!sit) return;
@@ -683,7 +856,7 @@ const keys = {};
 let userInteracted = false;
 let crouch = false;
 addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') { if (e.code === 'Escape') e.target.blur(); return; }
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) { if (e.code === 'Escape') e.target.blur(); return; }
   if (e.code === 'Tab') { e.preventDefault(); toggleMenu(); return; }
   if (sit) {
     if (e.code === 'Escape') { exitSit(); return; }
@@ -691,13 +864,14 @@ addEventListener('keydown', (e) => {
       const v = sit.tv.video;
       if (e.code === 'BracketRight') cycleChannel(sit.tv, 1);
       if (e.code === 'BracketLeft') cycleChannel(sit.tv, -1);
-      if (v && sit.tv.source.startsWith('ch:')) {
+      if (v && sit.tv.source.startsWith('show:')) {
         if (e.code === 'Space') { v.paused ? v.play() : v.pause(); e.preventDefault(); }
         if (e.code === 'ArrowRight') v.currentTime += 15;
         if (e.code === 'ArrowLeft') v.currentTime -= 15;
-        if (e.code === 'KeyN') nextEpisode(sit.tv, 1);
-        if (e.code === 'KeyP') nextEpisode(sit.tv, -1);
       }
+      if (sit.tv.source.startsWith('show:')) { if (e.code === 'KeyN') nextEpisode(sit.tv, 1); if (e.code === 'KeyP') nextEpisode(sit.tv, -1); }
+      if (e.code === 'ArrowUp') cycleChannel(sit.tv, 1);
+      if (e.code === 'ArrowDown') cycleChannel(sit.tv, -1);
     }
     return;
   }
@@ -726,7 +900,7 @@ renderer.domElement.addEventListener('mousedown', (e) => {
 });
 controls.addEventListener('unlock', () => { if (!sit && $('#menu').hidden) showStart(true); });
 controls.addEventListener('lock', () => { $('#start').hidden = true; userInteracted = true; });
-function showStart(v) { $('#start').hidden = !v; }
+function showStart(v) { $('#start').hidden = !v; if (v) { renderQuick(); $('#enter').textContent = 'Resume'; } }
 $('#enter').addEventListener('click', () => { userInteracted = true; controls.lock(); });
 
 // ============================================================ movement
@@ -751,7 +925,7 @@ function serialize() {
     const o = { key: it.key, kind: it.kind };
     const g = it.group;
     if (!it.inConsole && !it.onTurntable && g.parent === scene) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
-    if (it.kind === 'tv') { o.model = it.model; o.source = it.source; }
+    if (it.kind === 'tv') { o.model = it.model; o.source = it.source; o.filter = it.filter; o.sourceName = it.source.startsWith('ch:') ? channels[+it.source.slice(3)]?.name : it.source.startsWith('show:') ? shows[+it.source.slice(5)]?.name : null; }
     if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; }
     if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = it.hasRecord; }
     if (it.kind === 'record') { o.rec = it.rec; o.onTurntable = !!it.onTurntable; }
@@ -829,7 +1003,7 @@ async function buildWorld() {
         else continue;
       }
       if (o.pos) { it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true; }
-      if (it.kind === 'tv' && o.source) it._savedSource = o.source;
+      if (it.kind === 'tv' && o.source) { it._savedSource = o.source; it._savedName = o.sourceName; if (o.filter) { it.filter = o.filter; applyTVFilter(it); } }
       if (it.kind === 'record' && o.onTurntable) putOnTurntable(it);
     }
     for (const o of state.items) if (o.kind === 'console' && o.cart) {
@@ -844,9 +1018,13 @@ async function buildWorld() {
   }
   items.filter((i) => i.kind === 'console').forEach(linkConsole);
   for (const tv of tvs) {
-    const src = tv._savedSource;
-    const hasConsole = consolesFor(tv).length > 0;
-    if (src && (src === SOURCE_OFF || src === SOURCE_AV || (src.startsWith('ch:') && channels[+src.slice(3)]))) setTVSource(tv, src, { force: true });
+    let src = tv._savedSource;
+    if (src && tv._savedName) {
+      if (src.startsWith('ch:')) { const i = channels.findIndex((c) => c.name === tv._savedName); src = i >= 0 ? 'ch:' + i : null; }
+      else if (src.startsWith('show:')) { const i = shows.findIndex((c) => c.name === tv._savedName); src = i >= 0 ? 'show:' + i : null; }
+    }
+    const hasConsole = consolesFor(tv).some((c) => c.cart);
+    if (src && src !== SOURCE_CAPTURE && (src === SOURCE_OFF || src === SOURCE_AV || src.startsWith('ch:') || src.startsWith('show:'))) setTVSource(tv, src, { force: true });
     else if (!hasConsole && channels.length) setTVSource(tv, 'ch:' + (tvs.indexOf(tv) % channels.length), { force: true });
     else setTVSource(tv, SOURCE_AV, { force: true });
   }
@@ -888,6 +1066,7 @@ function renderMenu() {
   const tab = activeTab();
   if (tab === 'library') renderLibrary();
   if (tab === 'tvs') renderTVs();
+  if (tab === 'live') renderLive();
   if (tab === 'records') renderRecords();
   if (tab === 'spawn') renderSpawn();
   if (tab === 'settings') renderSettings();
@@ -899,10 +1078,18 @@ function renderLibrary() {
   if (sel.options.length !== sysIds.length + 1) sel.innerHTML = '<option value="">All systems</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
   const q = $('#lib-search').value.toLowerCase(), sv = sel.value;
   const list = games.filter((g) => (!sv || g.system === sv) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
-  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span><button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
+  const offBtn = (g) => {
+    const f = g.game.file; if (!f || SYSTEMS[g.system].nativeOnly) return '';
+    if (downloading.has(f)) return `<span class="tag" data-prog="${esc(f)}">${Math.round(downloading.get(f) * 100)}%</span>`;
+    return offline.has(f) ? `<button data-unoff="${esc(g.key)}" title="Stored in this browser. Click to remove.">✓ Offline</button>` : `<button data-off="${esc(g.key)}" title="Download into this browser so it loads instantly">Save offline</button>`;
+  };
+  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
     : `<p class="meta">${helper.ok ? 'No games found. Put ROMs in your Drive folder: <b>' + esc(helper.status?.config.gamesDir) + '</b>/&lt;System&gt;/' : 'Start the helper to load your Drive library, or drag ROM files onto this window.'}</p>`;
   $('#lib-list').querySelectorAll('[data-hold]').forEach((b) => b.onclick = () => { const c = games.find((x) => x.key === b.dataset.hold); if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); toggleMenu(false); });
   $('#lib-list').querySelectorAll('[data-play]').forEach((b) => b.onclick = () => quickPlay(games.find((x) => x.key === b.dataset.play)));
+  $('#lib-list').querySelectorAll('[data-off]').forEach((b) => b.onclick = () => saveOffline(games.find((x) => x.key === b.dataset.off).game));
+  $('#lib-list').querySelectorAll('[data-unoff]').forEach((b) => b.onclick = async () => { await removeOffline(games.find((x) => x.key === b.dataset.unoff).game); renderLibrary(); });
+  navigator.storage?.estimate?.().then((e) => { const el = $('#lib-storage'); if (el) el.textContent = `Offline storage: ${(e.usage / 1e6).toFixed(0)} MB used of ${(e.quota / 1e9).toFixed(0)} GB`; });
 }
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
@@ -922,18 +1109,99 @@ function quickPlay(cart) {
   if (!con.on) powerConsole(con, true).then(go); else go();
 }
 
+function watchTarget() { return lastTV || tvs.reduce((b, t) => (!b || t.group.position.distanceTo(camera.position) < b.group.position.distanceTo(camera.position) ? t : b), null); }
+function sitAt(tv) { $('#menu').hidden = true; const con = consolesFor(tv).find((c) => c.on); enterSit(tv, tv.source === SOURCE_AV && con ? 'play' : 'watch'); }
+
 function renderTVs() {
+  const filt = (tv) => `<select data-filter="${tvs.indexOf(tv)}"><option value="default" ${tv.filter === 'default' ? 'selected' : ''}>Look: room default</option>${Object.entries(M.TV_FILTERS).map(([k, f]) => `<option value="${k}" ${tv.filter === k ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>`;
   $('#tv-list').innerHTML = tvs.map((tv, i) => {
-    const opts = tvSources(tv).map((s) => `<option value="${s}" ${s === tv.source ? 'selected' : ''}>${esc(sourceLabel(s))}</option>`).join('');
-    const ch = tv.source.startsWith('ch:') ? channels[+tv.source.slice(3)] : null;
-    const eps = ch ? `<select data-ep="${i}">${ch.files.map((f, k) => `<option value="${esc(f)}" ${k === tv.fileIdx ? 'selected' : ''}>${esc(f.split('/').slice(1).join(' / ') || f)}</option>`).join('')}</select>` : '';
+    const opts = [...tvSources(), ...shows.map((s, k) => 'show:' + k)].map((s) => `<option value="${s}" ${s === tv.source ? 'selected' : ''}>${esc(sourceLabel(s))}</option>`).join('');
+    const sh = tv.source.startsWith('show:') ? shows[+tv.source.slice(5)] : null;
+    const eps = sh && sh.items.length ? `<select data-ep="${i}">${sh.items.map((it, k) => `<option value="${k}" ${k === tv.epIdx ? 'selected' : ''}>${esc(it.title)}</option>`).join('')}</select>` : '';
     const cons = consolesFor(tv).map((c) => `${c.m.name}${c.cart ? ' (' + c.cart.game.name + ')' : ''}${c.on ? ' · ON' : ''}`).join(', ') || 'no console nearby';
-    return `<div class="tvrow"><div class="top"><b>${esc(tv.m.name)}</b><select data-src="${i}">${opts}</select><button data-watch="${i}">Sit here</button></div>${eps}<div class="meta">AV: ${esc(cons)}</div></div>`;
-  }).join('') + `<p class="meta">TV channels = folders in <b>${esc(helper.status?.config.tvDir || 'Drive/RetroDen/TV')}</b>. Each folder becomes a channel that plays its videos on a loop, starting mid-show like real TV.</p>`;
-  $('#tv-list').querySelectorAll('[data-src]').forEach((s) => s.onchange = () => { setTVSource(tvs[+s.dataset.src], s.value); renderTVs(); });
-  $('#tv-list').querySelectorAll('[data-ep]').forEach((s) => s.onchange = () => { const tv = tvs[+s.dataset.ep]; playChannel(tv, tv.chIdx, s.value); });
-  $('#tv-list').querySelectorAll('[data-watch]').forEach((b) => b.onclick = () => { const tv = tvs[+b.dataset.watch]; $('#menu').hidden = true; const con = consolesFor(tv).find((c) => c.on); enterSit(tv, tv.source === SOURCE_AV && con ? 'play' : 'watch'); });
+    const now = tv.nowPlaying && tv.source !== SOURCE_AV && tv.source !== SOURCE_OFF ? ` · now: ${esc(tv.nowPlaying)}` : '';
+    return `<div class="tvrow"><div class="top"><b>${esc(tv.m.name)}</b><select data-src="${i}">${opts}</select>${filt(tv)}<button data-watch="${i}">Sit here</button></div>${eps}<div class="meta">AV: ${esc(cons)}${now}</div></div>`;
+  }).join('');
+  $('#tv-list').querySelectorAll('[data-src]').forEach((s) => s.onchange = () => { setTVSource(tvs[+s.dataset.src], s.value); setTimeout(renderTVs, 50); });
+  $('#tv-list').querySelectorAll('[data-filter]').forEach((s) => s.onchange = () => { const tv = tvs[+s.dataset.filter]; tv.filter = s.value; applyTVFilter(tv); markDirty(); });
+  $('#tv-list').querySelectorAll('[data-ep]').forEach((s) => s.onchange = () => { const tv = tvs[+s.dataset.ep]; saveShowProgress(tv); playShow(tv, +tv.source.slice(5), +s.value); });
+  $('#tv-list').querySelectorAll('[data-watch]').forEach((b) => b.onclick = () => sitAt(tvs[+b.dataset.watch]));
 }
+
+// ---- Live TV guide + channel / show manager
+function renderLive() {
+  const tv = watchTarget();
+  const now = Date.now();
+  const rows = channels.map((ch, i) => {
+    const ok = ch.items.filter((x) => !x.bad);
+    const slot = ok.length ? liveSlot({ name: ch.name, items: ok }, now) : null;
+    const what = ch.loading ? 'Tuning…' : slot ? `${esc(slot.item.title)} <span class="meta">· ${fmtTime(slot.remaining)} left</span>` : ch.kind === 'ia' ? '<span class="meta">No videos found</span>' : '';
+    const tag = ch.kind === 'drive' ? 'Drive' : ch.fromDrive ? 'Drive list · Archive' : 'Internet Archive';
+    return `<div class="item"><b style="width:44px;color:#4dff6a;font-family:monospace">${chNum(i)}</b><div class="grow"><div class="name">${esc(ch.name)} <span class="tag">${tag}</span></div><div class="meta name">${what}</div></div>${ch.custom ? `<button data-rm="${i}" title="Remove channel">✕</button>` : ''}<button class="pri" data-tune="${i}">Watch</button></div>`;
+  }).join('');
+  const showRows = shows.map((s, i) => `<div class="item"><div class="grow"><div class="name">${esc(s.name)} <span class="tag">${s.kind === 'drive' ? 'Drive' : 'Internet Archive'}</span></div><div class="meta">${s.items.length ? s.items.length + ' episodes' : s.kind === 'ia' ? 'loads when you watch' : ''}</div></div>${s.custom ? `<button data-rmshow="${i}">✕</button>` : ''}<button class="pri" data-show="${i}">Watch</button></div>`).join('');
+  const missing = IA_PRESETS.filter((p) => !(settings.iaChannels || []).some((c) => c.name === p.name));
+  $('#live').innerHTML = `
+    <p class="meta">Live channels run off the clock: flip to one and you land mid-show, like real TV. Nothing needs to stay running except the helper, which relays Internet Archive video to the TVs.${helper.ok ? '' : ' <b style="color:#f88">The helper isn\'t connected, so Archive channels show static.</b>'} “Watch” tunes <b>${esc(tv ? tv.m.name : 'a TV')}</b>.</p>
+    <h3 class="sec">Guide</h3><div class="list">${rows || '<p class="meta">No channels yet.</p>'}</div>
+    <h3 class="sec">Add a live channel</h3>
+    <div class="set">
+      <label>Channel name<input id="ch-name" placeholder="Saturday Morning"></label>
+      <label>Internet Archive sources, one per line: an archive.org link, an item id, <code style="display:inline;padding:0 4px">collection:classic_tv</code>, or <code style="display:inline;padding:0 4px">search:popeye</code><textarea id="ch-src" rows="3" placeholder="https://archive.org/details/...\ncollection:classic_cartoons\nsearch:80s commercials"></textarea></label>
+      <div class="row"><button class="pri" id="ch-add">Add channel</button>${missing.map((p) => `<button data-preset="${esc(p.name)}">+ ${esc(p.name)}</button>`).join('')}</div>
+      <p class="meta">You can also keep channels on Drive: <b>Channels/&lt;Name&gt;/</b> with videos, or <b>Channels/&lt;Name&gt;.txt</b> with Archive links, one per line.</p>
+    </div>
+    <h3 class="sec">On demand</h3><div class="list">${showRows || '<p class="meta">Put shows in your Drive <b>Shows/&lt;Show Name&gt;/</b> folder, or add one from the Archive below.</p>'}</div>
+    <div class="set" style="margin-top:10px">
+      <div class="row"><input id="sh-name" placeholder="Show name"><input id="sh-src" placeholder="archive.org link or item id with the episodes"><button id="sh-add">Add show</button></div>
+    </div>`;
+  const B = (sel, fn) => $('#live').querySelectorAll(sel).forEach((b) => b.onclick = () => fn(b));
+  B('[data-tune]', (b) => { const t = watchTarget(); if (!t) return; setTVSource(t, 'ch:' + b.dataset.tune); sitAt(t); });
+  B('[data-show]', (b) => { const t = watchTarget(); if (!t) return; setTVSource(t, 'show:' + b.dataset.show); sitAt(t); });
+  B('[data-rm]', (b) => { const ch = channels[+b.dataset.rm]; settings.iaChannels = settings.iaChannels.filter((c) => c.name !== ch.name); saveSettings(); rebuildChannelList(); });
+  B('[data-rmshow]', (b) => { const s = shows[+b.dataset.rmshow]; settings.iaShows = (settings.iaShows || []).filter((c) => c.name !== s.name); saveSettings(); rebuildChannelList(); });
+  B('[data-preset]', (b) => { settings.iaChannels.push({ ...IA_PRESETS.find((p) => p.name === b.dataset.preset) }); saveSettings(); rebuildChannelList(); });
+  $('#ch-add').onclick = () => {
+    const name = $('#ch-name').value.trim(), sources = $('#ch-src').value.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (!name || !sources.length) return toast('Give the channel a name and at least one source.', true);
+    sources.forEach(forgetSource);
+    settings.iaChannels.push({ name, sources }); saveSettings(); rebuildChannelList();
+  };
+  $('#sh-add').onclick = () => {
+    const name = $('#sh-name').value.trim(), src = $('#sh-src').value.trim();
+    if (!name || !src) return toast('Give the show a name and an archive.org link.', true);
+    settings.iaShows = [...(settings.iaShows || []), { name, sources: [src] }]; saveSettings(); rebuildChannelList();
+  };
+}
+let driveChannelData = [], driveShowData = [];
+function rebuildChannelList() {
+  const names = new Map(tvs.map((tv) => [tv, tv.source.startsWith('ch:') ? channels[+tv.source.slice(3)]?.name : null]));
+  const old = channels;
+  buildChannels(driveChannelData, driveShowData);
+  for (const ch of channels) { const o = old.find((x) => x.name === ch.name && x.kind === ch.kind); if (o && o.items.length) ch.items = o.items; }
+  for (const tv of tvs) { const n = names.get(tv); if (n) { const i = channels.findIndex((c) => c.name === n); tv.source = i >= 0 ? 'ch:' + i : SOURCE_OFF; } }
+  loadAllIA();
+  renderLive();
+}
+
+// ---- quick settings (pause screen + Settings tab)
+function quickSettingsHTML() {
+  const sel = (id, val, opts) => `<select id="${id}">${opts.map(([v, t]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+  return `<div class="quick">
+    <label>TV look${sel('q-filter', settings.tvFilter, [['auto', 'Auto (by TV era)'], ...Object.entries(M.TV_FILTERS).map(([k, f]) => [k, f.name])])}</label>
+    <label>TV sound${sel('q-tvaudio', settings.tvAudio, [['spatial', '3D (distance + left/right)'], ['proximity', 'Proximity (distance only)'], ['room', 'Whole room']])}</label>
+    <label>Vinyl sound${sel('q-vinyl', settings.vinylAudio, [['proximity', 'Proximity'], ['room', 'Whole room']])}</label>
+    <label>Sound radius <span id="q-rad-v">${settings.vinylRadius} m</span><input id="q-rad" type="range" min="2" max="14" step="0.5" value="${settings.vinylRadius}"></label>
+  </div>`;
+}
+function bindQuickSettings(root) {
+  const q = (id) => root.querySelector('#' + id);
+  q('q-filter').onchange = (e) => { settings.tvFilter = e.target.value; saveSettings(); tvs.forEach(applyTVFilter); };
+  q('q-tvaudio').onchange = (e) => { settings.tvAudio = e.target.value; saveSettings(); };
+  q('q-vinyl').onchange = (e) => { settings.vinylAudio = e.target.value; saveSettings(); };
+  q('q-rad').oninput = (e) => { settings.vinylRadius = settings.tvRadius = +e.target.value; q('q-rad-v').textContent = settings.vinylRadius + ' m'; saveSettings(); };
+}
+function renderQuick() { const el = $('#quick'); if (!el) return; el.innerHTML = quickSettingsHTML(); bindQuickSettings(el); }
 
 function renderSpawn() {
   const tvBtns = Object.entries(M.TV_MODELS).map(([k, v]) => `<button data-tv="${k}">📺 ${esc(v.name)}</button>`).join('');
@@ -999,9 +1267,11 @@ function renderSettings() {
     <label>TV folder (each subfolder is a channel)<input id="s-tv" value="${esc(c.tvDir || '')}"></label>
     <label>Custom folder (Labels/&lt;System&gt;/&lt;rom&gt;.png, Posters/, Misc/wallpaper.png, floor.png)<input id="s-custom" value="${esc(c.customDir || '')}"></label>
     <button class="pri" id="s-save">Save folders &amp; reload</button>
+    <h3>Screens &amp; sound</h3><div id="quick2"></div>
     <h3>Emulation</h3>
+    <label><span><input type="checkbox" id="s-autocache" ${settings.autoCacheRoms ? 'checked' : ''}> Keep games under 128 MB in browser storage after the first play, so they load instantly next time</span></label>
     <label>Run games with<select id="s-mode"><option value="browser">RetroArch cores in the browser (every TV live at once)</option><option value="native">Native RetroArch app (window captured onto the TV)</option></select></label>
-    <p>Native mode launches /Applications/RetroArch.app with your installed cores (Online Updater → Core Downloader). Only one native game runs at a time.</p>
+    <p>Native mode launches /Applications/RetroArch.app with your installed cores (Online Updater → Core Downloader). Only one native game runs at a time. Wii and GameCube always run natively: in Dolphin.app if it's installed (real Wii Remotes over Bluetooth), otherwise RetroArch's Dolphin core. ${helper.ok ? `Dolphin.app: ${helper.status.dolphin ? 'found' : 'not installed'} · RetroArch Dolphin core: ${helper.status.dolphinCore ? 'installed' : 'not installed'}` : ''}</p>
     <h3>Spotify</h3>
     <p>1) Open developer.spotify.com/dashboard → Create app. 2) Add Redirect URI <b>${esc(redirect)}</b>. 3) Tick “Web API” and “Web Playback SDK”. 4) Paste the Client ID here. Premium is required for playback.</p>
     <label>Spotify Client ID<input id="s-spid" value="${esc(SP.getClientId())}"></label>
@@ -1011,6 +1281,8 @@ function renderSettings() {
     <p class="meta">RetroDen v${VERSION}. The web app updates itself whenever it's republished. The helper pulls updates every 30 minutes.</p>
   </div>`;
   $('#s-mode').value = settings.emuMode;
+  $('#quick2').innerHTML = quickSettingsHTML(); bindQuickSettings($('#quick2'));
+  $('#s-autocache').onchange = (e) => { settings.autoCacheRoms = e.target.checked; saveSettings(); };
   $('#s-mode').onchange = (e) => { settings.emuMode = e.target.value; saveSettings(); updateChips(); };
   $('#s-spid').onchange = (e) => SP.setClientId(e.target.value);
   $('#s-sens').oninput = (e) => { settings.sens = +e.target.value; controls.pointerSpeed = settings.sens; saveSettings(); };
@@ -1077,19 +1349,32 @@ function frame() {
     helper.ok = helper.status.app === 'retroden-helper';
   } catch { helper.ok = false; }
   if (helper.ok) {
-    [library, { channels }, customAssets] = await Promise.all([
+    let ch, sh;
+    [library, ch, customAssets, sh] = await Promise.all([
       helper.get('/api/library').catch(() => ({ systems: [] })),
       helper.get('/api/channels').catch(() => ({ channels: [] })),
       helper.get('/api/custom').catch(() => ({ posters: [], misc: [] })),
+      helper.get('/api/shows').catch(() => ({ shows: [] })),
     ]);
+    driveChannelData = ch.channels || []; driveShowData = sh.shows || [];
+    if (!(helper.status.features || []).includes('proxy')) toast('Your helper is updating to support Internet Archive TV. It refreshes itself within 30 minutes.', false, 8000);
   } else {
     const w = $('#helper-warning'); w.hidden = false;
     w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
   }
+  buildChannels(driveChannelData, driveShowData);
   await buildRoom();
   await buildWorld();
+  renderQuick();
+  loadAllIA();
+  // Drive video lengths are measured in the background; pick them up for the live schedule.
+  if (helper.ok) setTimeout(async () => {
+    const r = await helper.get('/api/channels').catch(() => null); if (!r) return;
+    driveChannelData = r.channels;
+    for (const c of r.channels) { const ch = channels.find((x) => x.kind === 'drive' && x.name === c.name); if (!ch || !c.files) continue; c.files.forEach((f, k) => { if (ch.items[k] && f.duration) ch.items[k].duration = f.duration; }); }
+  }, 90000);
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
   frame();
-  if (location.hash === '#debug') window.RD = { scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
 })();

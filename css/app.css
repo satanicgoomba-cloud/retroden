@@ -65,3 +65,10 @@ input, select { font: inherit; color: var(--text); background: #100d16; border: 
 .tvrow .top { display: flex; gap: 10px; align-items: center; }
 .tvrow .top b { flex: 1; }
 .tvrow select { max-width: 100%; }
+
+.quick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: 20px 0 0; text-align: left; }
+.quick label { display: grid; gap: 4px; color: var(--mute); font-size: 12px; }
+.quick select, .quick input { font-size: 13px; }
+textarea { font: inherit; color: var(--text); background: #100d16; border: 1px solid #3c3450; border-radius: 8px; padding: 8px 10px; resize: vertical; }
+h3.sec { margin: 16px 0 8px; font-size: 12px; color: var(--acc); text-transform: uppercase; letter-spacing: 1px; }
+.meta { color: var(--mute); font-size: 12px; }

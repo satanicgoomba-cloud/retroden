@@ -28,11 +28,12 @@
     <h1>RETRO<span>DEN</span></h1>
     <p class="sub">Your games, your Drive, your records, in one room.</p>
     <button id="enter" class="big">Click to enter</button>
+    <div id="quick"></div>
     <div class="keys">
       <div><b>WASD</b> move · <b>Mouse</b> look · <b>Shift</b> run · <b>C</b> crouch</div>
       <div><b>Click</b> pick up / place / insert / press · <b>E</b> use (power, sit at TV, slide record out)</div>
       <div><b>G</b> grab big things (TVs, consoles, turntable) · <b>R</b>/wheel rotate held · <b>Q</b> put back</div>
-      <div><b>[ ]</b> change channel on the TV you're looking at · <b>Tab</b> menu · <b>Esc</b> stand up</div>
+      <div><b>[ ]</b> flip channels on the TV you're looking at · <b>Tab</b> menu (games, Live TV guide, records) · <b>Esc</b> pause / stand up</div>
     </div>
     <div id="helper-warning" hidden class="warn"></div>
   </div>
@@ -42,6 +43,7 @@
   <div class="panel">
     <nav>
       <button data-tab="library" class="on">Games</button>
+      <button data-tab="live">Live TV</button>
       <button data-tab="tvs">TVs</button>
       <button data-tab="records">Records</button>
       <button data-tab="spawn">Add items</button>
@@ -51,7 +53,9 @@
     <section data-tab="library" class="on">
       <div class="row"><input id="lib-search" placeholder="Search your games…"><select id="lib-system"></select></div>
       <div id="lib-list" class="list"></div>
+      <p id="lib-storage" class="meta"></p>
     </section>
+    <section data-tab="live"><div id="live"></div></section>
     <section data-tab="tvs"><div id="tv-list" class="list"></div></section>
     <section data-tab="records">
       <div id="sp-login"></div>
