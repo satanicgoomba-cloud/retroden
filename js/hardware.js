@@ -15,6 +15,7 @@ export const HARDWARE = {
   n64:       { kind: 'console', size: [0.26, 0.075, 0.19], color: 0x2c2c30, accent: 0x55555c, slot: 'top', pad: 'pad', pads: 2 },
   genesis:   { kind: 'console', size: [0.28, 0.06, 0.21], color: 0x141416, accent: 0xb02020, slot: 'top', pad: 'pad', pads: 2 },
   sms:       { kind: 'console', size: [0.3, 0.07, 0.16], color: 0x18181a, accent: 0xb02020, slot: 'top', pad: 'pad', pads: 2 },
+  sg1000:    { kind: 'console', size: [0.28, 0.07, 0.15], color: 0xe8e4dc, accent: 0xb02020, slot: 'top', pad: 'pad', pads: 2 },
   s32x:      { kind: 'console', size: [0.28, 0.1, 0.21], color: 0x141416, accent: 0xd0a020, slot: 'top', pad: 'pad', pads: 2 },
   segacd:    { kind: 'console', size: [0.28, 0.1, 0.22], color: 0x151517, accent: 0x2060c0, slot: 'disc', pad: 'pad', pads: 2 },
   saturn:    { kind: 'console', size: [0.27, 0.075, 0.22], color: 0x3a3a40, accent: 0x6080c0, slot: 'disc', pad: 'pad', pads: 2 },

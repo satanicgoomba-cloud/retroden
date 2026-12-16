@@ -9,7 +9,7 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -347,7 +347,7 @@ async function transcode(req, res, file, startAt) {
 const NATIVE_CORES = {
   nes: ['mesen', 'fceumm', 'nestopia', 'quicknes'], snes: ['snes9x', 'bsnes', 'bsnes2014_accuracy', 'snes9x2002'], n64: ['mupen64plus_next', 'parallel_n64'],
   gb: ['gambatte', 'sameboy', 'mgba'], gbc: ['gambatte', 'sameboy', 'mgba'], gba: ['mgba', 'vbam'],
-  nds: ['melondsds', 'melonds', 'desmume'], genesis: ['genesis_plus_gx', 'blastem', 'picodrive'], sms: ['genesis_plus_gx', 'picodrive'],
+  nds: ['melondsds', 'melonds', 'desmume'], genesis: ['genesis_plus_gx', 'blastem', 'picodrive'], sms: ['genesis_plus_gx', 'picodrive'], sg1000: ['genesis_plus_gx', 'smsplus', 'gearsystem'],
   gg: ['genesis_plus_gx'], segacd: ['genesis_plus_gx', 'picodrive'], s32x: ['picodrive'], saturn: ['mednafen_saturn', 'yabause', 'kronos'],
   dreamcast: ['flycast'], psx: ['swanstation', 'pcsx_rearmed', 'mednafen_psx_hw', 'mednafen_psx'], pce: ['mednafen_pce_fast', 'mednafen_pce'],
   atari2600: ['stella', 'stella2014'], atari7800: ['prosystem'], lynx: ['handy', 'mednafen_lynx'], ngp: ['mednafen_ngp', 'race'],
