@@ -16,7 +16,8 @@ const VERSION = '1.2.0';
 // ============================================================ helper (local Drive bridge)
 const helper = {
   // Opened from the helper itself (Quest over Wi-Fi): it is the page's own origin
-  base: window.RETRODEN_HELPER || localStorage.getItem('retroden.helper') || 'http://127.0.0.1:7777',
+  // Opened from the helper on this Mac (http://127.0.0.1:7777): same origin too, nothing for the browser to block
+  base: window.RETRODEN_HELPER || window.RETRODEN_LOCAL || localStorage.getItem('retroden.helper') || 'http://127.0.0.1:7777',
   viaWifi: !!window.RETRODEN_HELPER,
   ok: false, status: null,
   drive: false, // no Mac helper: the library comes from your Google Drive (js/gdrive.js)
@@ -599,7 +600,11 @@ function putOnTV(modem, tv) {
   at(modem.group, c.x, _mb.max.y, c.z, tv.group.rotation.y); modem.group.updateMatrixWorld(true);
 }
 function webAvailable() {
-  if (!helper.mac) return helper.drive ? 'The TV browsers run on the Mac: on the Quest, use Quest over Wi-Fi (Settings on the Mac) instead of Google Drive.' : 'The TV browsers need the RetroDen helper on the Mac.';
+  if (!helper.mac) {
+    if (GD.inApp() || /OculusBrowser|Quest|Android/i.test(navigator.userAgent))
+      return 'On the Quest, the TV browsers run on your Mac. On the Mac: open RetroDen → Settings → Quest over Wi-Fi, turn it on, then open the address it shows in the Quest Browser and enter the code.';
+    return `Can't reach the RetroDen helper on this Mac. Open the room from the helper instead: ${LOCAL_URL}`;
+  }
   if (!(helper.status?.features || []).includes('web')) return 'Your helper is updating to support TV browsers. It refreshes itself within 30 minutes.';
   if (helper.status.web && !helper.status.web.chrome) return 'The TV browsers need Google Chrome installed on the Mac.';
   return null;
@@ -2007,6 +2012,8 @@ function renderPackages() {
 
 const REPO = 'satanicgoomba-cloud/retroden';
 const INSTALL_URL = `https://raw.githubusercontent.com/${REPO}/main/helper/install.sh`;
+// the helper's own address on this Mac (its port, if you changed it in Settings)
+const LOCAL_URL = (/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(helper.base) ? helper.base : 'http://127.0.0.1:7777') + '/';
 
 function updateChips() {
   const h = $('#st-helper');
@@ -2183,7 +2190,7 @@ function bindDrive() {
   } else {
     const w = $('#helper-warning'); w.hidden = false;
     if (GD.inApp() || /OculusBrowser|Quest|Android/i.test(navigator.userAgent)) w.innerHTML = `<b>No library yet.</b> Your games come from the RetroDen folder in your Google Drive: open the menu (Tab) → Settings → Google Drive.${GD.inApp() ? ' Sign in from the Quest Browser and open the app from there.' : ''}`;
-    else w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
+    else w.innerHTML = `<b>Can't reach the RetroDen helper.</b> If it's installed on this Mac, open the room from it instead: <a href="${esc(LOCAL_URL)}">${esc(LOCAL_URL)}</a> (browsers like Chrome now block websites from reaching apps on your computer unless you allow "Local network access" for the site). Your room layout follows you there; settings, save states and imported packages are kept separately for each address.<br>Not installed yet? It connects your library (ROMs, TV shows, labels), native RetroArch and the TV browsers. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
   }
   buildChannels(driveChannelData, driveShowData);
   try { await loadPackages(); } catch (e) { toast('Packages failed to load: ' + e.message, true, 8000); }

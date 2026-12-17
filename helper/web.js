@@ -73,7 +73,22 @@ function alive(key) { const c = caps[key]; return !!c && c.stream.getTracks().so
 
 const VK = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
 
-function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
+// TV browsers may only visit the internet: never this Mac (the helper, its settings page, other local apps)
+// or anything else on the home network. Checked on every address typed, and enforced inside each TV tab.
+const PRIVATE_V4 = /^(0|10|127)\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^192\.168\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
+function isLocalHost(host, extra = []) {
+  host = String(host || '').toLowerCase().replace(/\.$/, '');
+  return !host || host.startsWith('[') || host.includes(':') || PRIVATE_V4.test(host) || /^\d+$/.test(host)
+    || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || !host.includes('.')
+    || extra.includes(host);
+}
+function blockPatterns(extra = []) {
+  const hosts = ['localhost', '*.localhost', '*.local', '*.internal', '0.*', '10.*', '127.*', '169.254.*', '192.168.*', '[*',
+    ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*`), ...Array.from({ length: 64 }, (_, i) => `100.${64 + i}.*`), ...extra];
+  return hosts.flatMap((h) => h.endsWith('*') ? [`*://${h}`] : [`*://${h}/*`, `*://${h}:*`]);
+}
+
+function createWeb({ stateDir, helperUrl, chromeApp, localHosts = () => [], log = console.log }) {
   const profile = path.join(stateDir, 'web-profile');
   let proc = null, ws = null, starting = null, seq = 0, ua = '', hostSession = null, idleTimer = null;
   const pending = new Map();
@@ -114,8 +129,22 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
       ua = (ver['User-Agent'] || '').replace('HeadlessChrome', 'Chrome');
       ws = new WebSocket(ver.webSocketDebuggerUrl);
       await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = () => bad(new Error('could not reach Chrome')); });
-      ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); } };
+      ws.onmessage = (m) => {
+        const d = JSON.parse(m.data);
+        if (d.id && pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); return; }
+        // a page that opens its own window (not one of the TVs): close it, nobody could see or steer it
+        // every page or frame load in a TV tab (links, redirects, scripts) passes through here: local addresses fail
+        if (d.method === 'Fetch.requestPaused' && d.sessionId) {
+          let local = true; try { const u = new URL(d.params.request.url); local = !/^(https?|data|blob|about):$/.test(u.protocol) || (/^https?:$/.test(u.protocol) && isLocalHost(u.hostname, localHosts())); } catch {}
+          if (local) cmd('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'BlockedByClient' }, d.sessionId).catch(() => {});
+          else cmd('Fetch.continueRequest', { requestId: d.params.requestId }, d.sessionId).catch(() => {});
+          return;
+        }
+        const ti = d.method === 'Target.targetCreated' && d.params.targetInfo;
+        if (ti && ti.type === 'page' && ti.openerId) cmd('Target.closeTarget', { targetId: ti.targetId }).catch(() => {});
+      };
       ws.onclose = () => { ws = null; hostSession = null; for (const [, f] of pending) f({ error: { message: 'browser closed' } }); pending.clear(); };
+      await cmd('Target.setDiscoverTargets', { discover: true });
       const { targetId } = await cmd('Target.createTarget', { url: helperUrl() + '/web/host' });
       hostSession = (await cmd('Target.attachToTarget', { targetId, flatten: true })).sessionId;
       for (let i = 0; i < 50; i++) { await sleep(100); try { if (await evaluate(hostSession, 'typeof capture === "function"')) break; } catch {} }
@@ -136,9 +165,10 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
   function normalizeUrl(u) {
     u = String(u || '').trim();
     if (!u) return 'https://duckduckgo.com/';
-    if (/^https?:\/\//i.test(u)) return u;
-    if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/.*)?$/.test(u)) return 'https://' + u;
-    return 'https://duckduckgo.com/?q=' + encodeURIComponent(u);
+    if (!/^https?:\/\//i.test(u)) u = /^[\w-]+(\.[\w-]+)+(:\d+)?(\/.*)?$/.test(u) ? 'https://' + u : 'https://duckduckgo.com/?q=' + encodeURIComponent(u);
+    let host; try { host = new URL(u).hostname; } catch { throw Object.assign(new Error('That address is not valid'), { code: 400 }); }
+    if (isLocalHost(host, localHosts())) throw Object.assign(new Error('The TV browsers only go to the internet, not to this Mac or your home network'), { code: 400 });
+    return u;
   }
 
   let opening = Promise.resolve();
@@ -146,6 +176,7 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
   async function openNow({ tv, url, w = 1024, h = 768 }) {
     if (typeof tv !== 'string' || !tv) throw new Error('tv required');
     w = Math.max(320, Math.min(1920, Math.round(+w) || 1024)); h = Math.max(240, Math.min(1440, Math.round(+h) || 768));
+    const target = url === undefined ? undefined : normalizeUrl(url); // refuse local addresses before anything opens
     await start(); touch();
     let t = tabs.get(tv);
     if (t && !(await evaluate(hostSession, `alive(${JSON.stringify(tv)})`).catch(() => false))) { await close({ tv }).catch(() => {}); t = null; }
@@ -156,6 +187,9 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
       t = { targetId, sessionId, w, h };
       tabs.set(tv, t);
       await cmd('Page.enable', {}, sessionId);
+      await cmd('Network.enable', {}, sessionId);
+      await cmd('Network.setBlockedURLs', { urls: blockPatterns(localHosts()) }, sessionId); // images, scripts, fetches…
+      await cmd('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] }, sessionId); // …and page loads
       await fit(targetId, sessionId, w, h);
       await cmd('Page.addScriptToEvaluateOnNewDocument', { source: TAB_SCRIPT }, sessionId);
       if (ua) await cmd('Emulation.setUserAgentOverride', { userAgent: ua }, sessionId);
@@ -179,8 +213,8 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
         }
       } catch {}
       await evaluate(hostSession, `scale(${JSON.stringify(tv)}, ${w}, ${h})`).catch(() => {}); // send w×h, not the screen's pixel density
-      if (url !== undefined) await cmd('Page.navigate', { url: normalizeUrl(url) }, sessionId);
-    } else if (url) await cmd('Page.navigate', { url: normalizeUrl(url) }, t.sessionId);
+      if (target !== undefined) await cmd('Page.navigate', { url: target }, sessionId);
+    } else if (url) await cmd('Page.navigate', { url: target }, t.sessionId);
     return { ok: true };
   }
   // grow the tab's window so its page area (not the window) is exactly w×h
@@ -247,4 +281,4 @@ function createWeb({ stateDir, helperUrl, chromeApp, log = console.log }) {
   return { open, offer, answer, input, nav, state, close, status, stop: stopChrome, HOST_PAGE };
 }
 
-module.exports = { createWeb };
+module.exports = { createWeb, isLocalHost, blockPatterns };

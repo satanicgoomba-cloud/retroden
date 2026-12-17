@@ -12,7 +12,7 @@ const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 const { createWeb } = require('./web.js');
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -460,7 +460,7 @@ async function handle(req, res, wifi) {
       if (req.method === 'GET' && (u0.pathname === '/' || u0.pathname === '/index.html')) return send(res, 200, PAIR_PAGE, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return send(res, 401, { error: 'not paired' });
     }
-    if (!/^\/(api|proxy|file)(\/|$)/.test(u0.pathname)) return await serveSite(req, res, u0);
+    if (!/^\/(api|proxy|file)(\/|$)/.test(u0.pathname)) return await serveSite(req, res, u0, true);
     if (['/api/config', '/api/launch', '/api/stop-native'].includes(u0.pathname) && req.method !== 'GET') return send(res, 403, { error: 'change this on the Mac' });
   } else if (!hostOk(req.headers.host)) return send(res, 403, { error: 'bad host' });
   else if (origin) {
@@ -475,6 +475,9 @@ async function handle(req, res, wifi) {
   } else if (!wifi && req.method !== 'GET' && req.method !== 'HEAD') return send(res, 403, { error: 'origin required' }); // <video>/<img>/curl reads only
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const u = new URL(req.url, 'http://localhost');
+  // On this Mac the room is also served from here (http://127.0.0.1:7777/): browsers that won't let a website
+  // reach apps on your computer (Chrome's local network permission) have nothing to block when it's the same app
+  if (!wifi && !/^\/(api|proxy|file|web)(\/|$)/.test(u.pathname)) return await serveSite(req, res, u, false);
   try {
     switch (u.pathname) {
       case '/api/status':
@@ -514,7 +517,7 @@ async function handle(req, res, wifi) {
         if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
         const b = await readBody(req).catch(() => ({}));
         try { return send(res, 200, await web[u.pathname.slice(9)](b)); }
-        catch (e) { return send(res, e.code === 404 ? 404 : 500, { error: String(e.message || e) }); }
+        catch (e) { return send(res, e.code === 404 || e.code === 400 ? e.code : 500, { error: String(e.message || e) }); }
       }
       case '/': return send(res, 200, 'RetroDen helper ' + VERSION + ' is running. Open the RetroDen web app.');
       default: return send(res, 404, { error: 'not found' });
@@ -526,7 +529,8 @@ async function handle(req, res, wifi) {
 }
 
 // ---------- TV micro browsers (helper/web.js) ----------
-const web = createWeb({ stateDir: STATE_DIR, helperUrl: () => `http://127.0.0.1:${config.port}`, chromeApp: () => config.chromeApp || '/Applications/Google Chrome.app' });
+const web = createWeb({ stateDir: STATE_DIR, helperUrl: () => `http://127.0.0.1:${config.port}`, chromeApp: () => config.chromeApp || '/Applications/Google Chrome.app',
+  localHosts: () => [...lanIPs(), ...[os.hostname(), localName()].filter(Boolean).map((h) => h.toLowerCase())] });
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { web.stop(); process.exit(0); });
 process.on('exit', () => web.stop());
 
@@ -599,7 +603,7 @@ function applyWifi() {
     wifiServer = s;
   } catch (e) { wifiError = 'Could not start: ' + (e.message || e); console.error('[retroden] wifi:', wifiError); }
 }
-async function serveSite(req, res, u) { // the web app's own files, from this helper's copy of the repo
+async function serveSite(req, res, u, wifi) { // the web app's own files, from this helper's copy of the repo
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' });
   let rel; try { rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html'; } catch { return send(res, 404, { error: 'not found' }); }
   if (rel.split('/').some((p) => p.startsWith('.') || p === 'helper' || p === 'node_modules')) return send(res, 404, { error: 'not found' });
@@ -607,8 +611,8 @@ async function serveSite(req, res, u) { // the web app's own files, from this he
   let st; try { st = await fsp.stat(file); } catch { return send(res, 404, { error: 'not found' }); }
   if (!st.isFile()) return send(res, 404, { error: 'not found' });
   const ext = path.extname(file).slice(1).toLowerCase();
-  let body = await fsp.readFile(file);
-  if (rel === 'index.html') body = Buffer.from(body.toString('utf8').replace('<script', '<script>window.RETRODEN_HELPER = location.origin;</script>\n<script'));
+  let body; try { body = await fsp.readFile(file); } catch { return send(res, 500, { error: 'could not read ' + rel }); }
+  if (rel === 'index.html') body = Buffer.from(body.toString('utf8').replace('<script', `<script>window.${wifi ? 'RETRODEN_HELPER' : 'RETRODEN_LOCAL'} = location.origin;</script>\n<script`));
   res.writeHead(200, { 'Content-Type': SITE_MIME[ext] || MIME[ext] || 'application/octet-stream', 'Content-Length': body.length, 'Cache-Control': 'no-cache' });
   res.end(req.method === 'HEAD' ? undefined : body);
 }
