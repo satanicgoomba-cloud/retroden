@@ -8,6 +8,7 @@ import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 import { setupXR } from './xr.js';
 import * as GD from './gdrive.js';
+import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
 const $ = (s) => document.querySelector(s);
 const VERSION = '1.2.0';
@@ -192,7 +193,7 @@ async function buildRoomStyle(style) {
 
 // ============================================================ TVs, Live TV, on-demand shows
 const tvs = [];
-const SOURCE_AV = 'av:0', SOURCE_OFF = 'off', SOURCE_CAPTURE = 'capture';
+const SOURCE_AV = 'av:0', SOURCE_OFF = 'off', SOURCE_CAPTURE = 'capture', SOURCE_WEB = 'web';
 const isAV = (s) => s === 'av' || (s || '').startsWith('av:');
 const avIdx = (s) => ((s || '').startsWith('av:') ? +s.slice(3) : 0);
 let shows = [];      // { name, kind: 'drive'|'ia', items: [{ title, url, duration, source }] }
@@ -236,11 +237,12 @@ function filterFor(tv) {
 function applyTVFilter(tv) { M.applyFilter(tv.m.screen, filterFor(tv)); }
 
 const chNum = (i) => String(i + 2).padStart(2, '0'); // channels start at 02, like old sets
-function tvSources(tv) { return [SOURCE_OFF, ...(tv?.inputs || [null]).map((_, i) => 'av:' + i), ...channels.map((c, i) => 'ch:' + i)]; }
+function tvSources(tv) { return [SOURCE_OFF, ...(tv?.inputs || [null]).map((_, i) => 'av:' + i), ...(tv?.web ? [SOURCE_WEB] : []), ...channels.map((c, i) => 'ch:' + i)]; }
 function sourceLabel(src) {
   if (src === SOURCE_OFF) return 'Off';
   if (isAV(src)) return `AV ${avIdx(src) + 1}`;
   if (src === SOURCE_CAPTURE) return 'Window capture';
+  if (src === SOURCE_WEB) return 'Internet';
   if (src.startsWith('show:')) { const s = shows[+src.slice(5)]; return s ? 'On demand · ' + s.name : 'Show'; }
   const i = +src.slice(3), c = channels[i];
   return c ? `CH ${chNum(i)} · ${c.name}` : 'No channel';
@@ -257,6 +259,7 @@ function setTVSource(tv, src, opts = {}) {
   else {
     if (tv.video) { tv.video.pause(); tv.video.removeAttribute('src'); tv.video.load(); }
     if (isAV(src)) { const c = tv.inputs?.[avIdx(src)]; showOSD(tv, 'AV' + (avIdx(src) + 1), c ? c.m.name : 'nothing plugged in'); }
+    if (src === SOURCE_WEB) showOSD(tv, 'ONLINE', tv.web?.title || 'Connected at 56k');
   }
   if (src === SOURCE_CAPTURE && !tv.capture) {
     captureWindowTexture().then((c) => { tv.capture = c; c.stream.getVideoTracks()[0].onended = () => { if (tv.capture === c) tv.capture = null; }; })
@@ -529,12 +532,18 @@ function updateTV(tv, now, camPos) {
     else if (c && c.emu && c.emu.texture) { tex = c.emu.texture; mode = 2; aspect = c.emu.updateAspect(); }
     else if (c) mode = 1;
     else mode = activeConsole(tv) ? 3 : tv.m.crt && tv.model !== 'silver03' ? 1 : 3;
+  } else if (tv.source === SOURCE_WEB) {
+    if (webTV.ready(tv)) { tex = tv.web.texture; mode = 2; aspect = tv.web.video.videoWidth / tv.web.video.videoHeight || 4 / 3; } else mode = tv.web ? 1 : 3;
   } else if (tv.source === SOURCE_CAPTURE) {
     if (tv.capture) { tex = tv.capture.texture; mode = 2; aspect = tv.capture.video.videoWidth / tv.capture.video.videoHeight || 16 / 9; } else mode = 3;
   } else if (tv.video && !tv.waiting && tv.video.readyState >= 2) { tex = tv.videoTex; mode = 2; aspect = tv.video.videoWidth / tv.video.videoHeight || 4 / 3; }
   else mode = 1;
   u.mode.value = mode;
   if (tex) { u.map.value = tex; u.texAspect.value.set(aspect, 1); }
+  // web pages get finer scanlines (same look, readable text)
+  if (!tv._baseRes) tv._baseRes = u.res.value.clone();
+  const wantRes = tv.source === SOURCE_WEB ? Math.max(tv._baseRes.y, 480) : tv._baseRes.y;
+  if (u.res.value.y !== wantRes) u.res.value.set(wantRes * tv._baseRes.x / tv._baseRes.y, wantRes);
   u.osd.value = now < tv.osdUntil && tv.source !== SOURCE_OFF ? 1 : 0;
   tv.light.intensity = mode === 0 ? 0 : mode === 1 ? 0.35 : 0.7;
 
@@ -557,7 +566,149 @@ function updateTV(tv, now, camPos) {
     } else { tv.video.volume = vol; tv.video.muted = !userInteracted; }
   }
   for (const c of consolesFor(tv)) if (c.emu) c.emu.setVolume(c === activeConsole(tv) ? vol : 0);
+  if (tv.web && userInteracted) webTV.updateAudio(tv, vol, pan, tv.source === SOURCE_WEB);
 }
+
+// ============================================================ dial-up modems → TV micro browsers (helper/web.js on the Mac)
+const webTV = createWebTV({ helper, ensureAudio, toast });
+const modems = [];
+const bookmarks = () => { try { const b = JSON.parse(localStorage.getItem('retroden.bookmarks')); if (Array.isArray(b) && b.length) return b; } catch {} return DEFAULT_BOOKMARKS; };
+function createModem(key) {
+  const m = M.makeModem();
+  const modem = { kind: 'modem', key: key || `modem:${Date.now()}`, group: m.group, m, state: 'idle', tv: null, audio: null };
+  modems.push(modem);
+  return registerItem(modem);
+}
+const _mb = new THREE.Box3(), _mp = new THREE.Vector3();
+function tvUnder(modem) { // the TV this modem is sitting on
+  if (modem.held || modem.group.parent !== scene) return null;
+  modem.group.getWorldPosition(_mp);
+  let best = null, bestD = 0.12;
+  for (const tv of tvs) {
+    if (tv.held) continue;
+    _mb.setFromObject(tv.group);
+    if (_mp.x < _mb.min.x - 0.04 || _mp.x > _mb.max.x + 0.04 || _mp.z < _mb.min.z - 0.04 || _mp.z > _mb.max.z + 0.04) continue;
+    const d = Math.abs(_mp.y - _mb.max.y);
+    if (d < bestD) { best = tv; bestD = d; }
+  }
+  return best;
+}
+function putOnTV(modem, tv) {
+  tv.group.updateMatrixWorld(true); _mb.setFromObject(tv.group);
+  const c = _mb.getCenter(new THREE.Vector3());
+  at(modem.group, c.x, _mb.max.y, c.z, tv.group.rotation.y); modem.group.updateMatrixWorld(true);
+}
+function webAvailable() {
+  if (!helper.mac) return helper.drive ? 'The TV browsers run on the Mac: on the Quest, use Quest over Wi-Fi (Settings on the Mac) instead of Google Drive.' : 'The TV browsers need the RetroDen helper on the Mac.';
+  if (!(helper.status?.features || []).includes('web')) return 'Your helper is updating to support TV browsers. It refreshes itself within 30 minutes.';
+  if (helper.status.web && !helper.status.web.chrome) return 'The TV browsers need Google Chrome installed on the Mac.';
+  return null;
+}
+async function dialUp(modem) {
+  const tv = tvUnder(modem);
+  if (!tv) return toast('Put the modem on top of a TV first.', true);
+  const why = webAvailable(); if (why) return toast(why, true, 8000);
+  if (tv.webModem && tv.webModem !== modem && tv.webModem.state !== 'idle') return toast('That TV is already online.', true);
+  modem.state = 'dialing'; modem.tv = tv; tv.webModem = modem;
+  if (tv.source !== SOURCE_WEB) tv._preWeb = tv.source;
+  showOSD(tv, 'DIALING', '555-0199');
+  let secs = 9;
+  if (userInteracted) {
+    const ctx = ensureAudio();
+    const gain = ctx.createGain(), pan = ctx.createStereoPanner(); gain.connect(pan).connect(ctx.destination);
+    modem.audio = { gain, pan };
+    secs = playDialup(ctx, gain);
+  }
+  const sound = new Promise((ok) => setTimeout(ok, secs * 1000));
+  try {
+    await Promise.all([webTV.online(tv, modem.lastUrl || WEB_HOME), sound]);
+    if (modem.state !== 'dialing') return; // hung up while dialing
+    modem.state = 'online';
+    tv.web.onState = () => { modem.lastUrl = tv.web?.url || modem.lastUrl; if (sit?.tv === tv && sit.kind === 'browse') renderWebBar(); };
+    setTVSource(tv, SOURCE_WEB, { force: true });
+    toast(`${tv.m.name} is online. Click the screen to use it, or E to sit and browse.`);
+  } catch (e) {
+    await sound;
+    modem.state = 'idle'; if (tv.webModem === modem) tv.webModem = null;
+    await webTV.offline(tv).catch(() => {});
+    showOSD(tv, 'NO CARRIER', ''); toast('Dial-up failed: ' + e.message, true, 8000);
+  }
+}
+async function hangUp(modem) {
+  const tv = modem.tv; modem.state = 'idle'; modem.tv = null;
+  try { modem.audio?.gain.disconnect(); } catch {} modem.audio = null;
+  if (!tv) return;
+  if (tv.webModem === modem) tv.webModem = null;
+  if (sit?.tv === tv && sit.kind === 'browse') exitSit();
+  await webTV.offline(tv);
+  if (tv.source === SOURCE_WEB) setTVSource(tv, tv._preWeb && tv._preWeb !== SOURCE_WEB ? tv._preWeb : SOURCE_AV, { force: true });
+  showOSD(tv, 'NO CARRIER', 'Disconnected');
+}
+function updateModems(now, camPos) {
+  for (const md of modems) {
+    // a modem that's moved off its TV hangs up
+    if (md.state !== 'idle' && !md.held && tvUnder(md) !== md.tv) hangUp(md);
+    const blink = (hz) => Math.sin(now / 1000 * hz * 6.283) > 0;
+    const busy = md.state === 'online' && md.tv?.web && md.tv.source === SOURCE_WEB;
+    const on = { HS: true, MR: true, AA: md.state === 'idle', OH: md.state !== 'idle', CD: md.state === 'online', TR: md.state !== 'idle',
+      RD: md.state === 'dialing' ? blink(9) : busy && Math.random() < 0.5, SD: md.state === 'dialing' ? blink(7) : busy && Math.random() < 0.25 };
+    for (const l of md.m.leds) l.mat.emissiveIntensity = on[l.name] ? 2.2 : 0;
+    if (md.audio && audioCtx) {
+      const pos = md.group.getWorldPosition(_v1), d = pos.distanceTo(camPos);
+      _rel.copy(pos).sub(camPos).applyQuaternion(_camInv.copy(camera.quaternion).invert());
+      md.audio.gain.gain.setTargetAtTime(falloff(d, settings.tvRadius), audioCtx.currentTime, 0.05);
+      md.audio.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, _rel.x / Math.max(0.6, _rel.length()))) * 0.85, audioCtx.currentTime, 0.05);
+    }
+  }
+}
+// pointing at a web TV: clicks from the crosshair (desktop) or a laser (VR)
+function webClickAt(tv, hit) {
+  const p = webTV.hitToPage(tv, hit); if (!p) return false;
+  webTV.send(tv, { t: 'move', ...p }); webTV.send(tv, { t: 'down', ...p }); webTV.send(tv, { t: 'up', ...p });
+  return true;
+}
+// desktop: the browser bar while sitting at a web TV
+function renderWebBar() {
+  const bar = $('#web-bar'), tv = sit?.tv;
+  if (!tv || sit.kind !== 'browse' || !tv.web) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const w = tv.web;
+  if (!bar.dataset.built) {
+    bar.dataset.built = '1';
+    bar.innerHTML = `<button data-a="back" title="Back">◀</button><button data-a="forward" title="Forward">▶</button><button data-a="reload" title="Reload">⟳</button><button data-a="home" title="Home">⌂</button>
+      <input id="web-url" spellcheck="false" autocomplete="off" placeholder="Type an address or search"><select id="web-marks"></select>
+      <button data-a="hangup" class="hang">Hang up</button><button data-a="stand">Stand up (Esc)</button>`;
+    bar.onclick = (e) => {
+      const a = e.target.dataset?.a, t = sit?.tv; if (!a || !t?.web) return;
+      if (a === 'home') webTV.nav(t, 'go', WEB_HOME);
+      else if (a === 'hangup') { if (t.webModem) hangUp(t.webModem); }
+      else if (a === 'stand') exitSit();
+      else webTV.nav(t, a);
+    };
+    $('#web-url').onkeydown = (e) => { if (e.key === 'Enter' && sit?.tv?.web) { webTV.nav(sit.tv, 'go', e.target.value); e.target.blur(); } };
+    $('#web-marks').onchange = (e) => { if (e.target.value && sit?.tv?.web) webTV.nav(sit.tv, 'go', e.target.value); e.target.selectedIndex = 0; };
+  }
+  $('#web-marks').innerHTML = '<option value="">Bookmarks…</option>' + bookmarks().map((b) => `<option value="${esc(b.url)}">${esc(b.name)}</option>`).join('');
+  if (document.activeElement !== $('#web-url')) $('#web-url').value = w.url || '';
+  bar.querySelector('[data-a=back]').disabled = !w.back; bar.querySelector('[data-a=forward]').disabled = !w.forward;
+}
+const _ndc = new THREE.Vector2(), _wray = new THREE.Raycaster();
+function webPointFromMouse(e) {
+  const tv = sit?.tv; if (!tv?.web) return null;
+  const r = renderer.domElement.getBoundingClientRect();
+  _ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  _wray.setFromCamera(_ndc, camera);
+  const hit = _wray.intersectObject(tv.m.screen, false)[0];
+  return hit ? webTV.hitToPage(tv, hit) : null;
+}
+let webMoveT = 0;
+renderer.domElement.addEventListener('mousemove', (e) => {
+  if (sit?.kind !== 'browse' || sit.t < 1) return;
+  const now = performance.now(); if (now - webMoveT < 33) return; webMoveT = now;
+  const p = webPointFromMouse(e); if (p) webTV.send(sit.tv, { t: 'move', b: e.buttons & 1, ...p });
+});
+renderer.domElement.addEventListener('mouseup', (e) => { if (sit?.kind === 'browse' && e.button === 0) { const p = webPointFromMouse(e); if (p) webTV.send(sit.tv, { t: 'up', ...p }); } });
+renderer.domElement.addEventListener('wheel', (e) => { if (sit?.kind === 'browse') { const p = webPointFromMouse(e) || { x: 0.5, y: 0.5 }; webTV.send(sit.tv, { t: 'wheel', ...p, dx: e.deltaX, dy: e.deltaY }); } }, { passive: true });
 
 // ============================================================ consoles
 let consoleSeq = 0;
@@ -1106,6 +1257,19 @@ function actionsFor(t) {
     const con = it.console;
     A.title = `${con.m.name} · controller ${it.index + 1}` + (con.on && con.emu ? ' · pick up to play' : '');
     A.click = ['Pick up controller', () => hold(it)];
+  } else if (it.kind === 'modem') {
+    const tv = it.state === 'idle' ? tvUnder(it) : it.tv;
+    A.title = 'Dial-up modem' + (tv ? ' · on ' + tv.m.name : ' · put it on top of a TV') + (it.state === 'dialing' ? ' · dialing…' : it.state === 'online' ? ' · connected' : '');
+    A.e = A.click = it.state === 'online' ? ['Hang up', () => hangUp(it)] : it.state === 'dialing' ? ['Cancel dialing', () => hangUp(it)] : tv ? ['Dial up: put ' + tv.m.name + ' online', () => dialUp(it)] : ['Put it on top of a TV to go online', null];
+    A.g = ['Move modem', () => hold(it)];
+  } else if (it.kind === 'tv' && it.source === SOURCE_WEB && it.web) {
+    lastTV = it;
+    A.title = it.m.name + ' · Internet' + (it.web.title ? ' · ' + it.web.title : '');
+    const p = t.hit && webTV.hitToPage(it, t.hit);
+    A.click = p ? ['Click', () => webClickAt(it, t.hit)] : ['Sit and browse', () => enterSit(it, 'browse')];
+    A.e = ['Sit and browse (mouse and keyboard)', () => enterSit(it, 'browse')];
+    A.ch = true;
+    A.g = ['Move TV', () => hold(it)];
   } else if (it.kind === 'tv') {
     lastTV = it;
     A.title = it.m.name + ' · ' + sourceLabel(it.source) + ((it.source.startsWith('ch:') || it.source.startsWith('show:')) && it.nowPlaying && !it.waiting ? ' · ' + it.nowPlaying : '');
@@ -1174,6 +1338,7 @@ function enterSit(tv, kind) {
   if (kind === 'play' && con?.emu) { con.emu.setGamepad(true); con.emu.setActive(true); }
   if (kind === 'play' && con?.native) toast('Click the RetroArch window to control the game. Press Esc here to stand up.');
   const hud = $('#sit-hud'); hud.hidden = false;
+  if (kind === 'browse') { hud.textContent = 'Browsing on the TV · your mouse and keyboard go to the page · Esc to stand up'; renderWebBar(); webTV.refreshState(tv); return; }
   hud.textContent = kind === 'play'
     ? `Playing ${con?.cart?.game.name || ''} · keyboard or gamepad · F2 save state · F4 load · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
@@ -1181,7 +1346,7 @@ function enterSit(tv, kind) {
 function exitSit() {
   if (!sit) return;
   if (sit.console?.emu) { sit.console.emu.setActive(false); sit.console.emu.setGamepad(false); }
-  sit.back = true; sit.t = 0;
+  sit.back = true; sit.t = 0; $('#web-bar').hidden = true;
   [sit.to, sit.from] = [sit.from, sit.to]; [sit.toQ, sit.fromQ] = [sit.fromQ, sit.toQ];
   $('#sit-hud').hidden = true;
   renderer.domElement.focus();
@@ -1202,7 +1367,7 @@ let userInteracted = false;
 let crouch = false;
 addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) { if (e.code === 'Escape') e.target.blur(); return; }
-  if (e.code === 'Tab') { e.preventDefault(); toggleMenu(); return; }
+  if (e.code === 'Tab' && !(sit?.kind === 'browse')) { e.preventDefault(); toggleMenu(); return; }
   const pc = controls.isLocked ? playingWith() : null;
   if (pc) {
     if (e.code === 'F2') { e.preventDefault(); pc.emu.saveState(); return; }
@@ -1214,6 +1379,11 @@ addEventListener('keydown', (e) => {
   }
   if (sit) {
     if (e.code === 'Escape') { exitSit(); return; }
+    if (sit.kind === 'browse' && sit.tv.web) {
+      if (['Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Backspace', 'PageUp', 'PageDown'].includes(e.code)) e.preventDefault();
+      webTV.send(sit.tv, { t: 'key', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey });
+      return;
+    }
     if (sit.kind === 'watch') {
       const v = sit.tv.video;
       if (e.code === 'BracketRight') cycleChannel(sit.tv, 1);
@@ -1246,6 +1416,7 @@ addEventListener('keyup', (e) => { keys[e.code] = false; const d = padDown.get(e
 addEventListener('wheel', (e) => { if (held && controls.isLocked) heldRot += Math.sign(e.deltaY) * 0.2; }, { passive: true });
 renderer.domElement.addEventListener('mousedown', (e) => {
   userInteracted = true;
+  if (sit?.kind === 'browse') { if (e.button === 0 && sit.t >= 1) { const p = webPointFromMouse(e); if (p) { webTV.send(sit.tv, { t: 'move', ...p }); webTV.send(sit.tv, { t: 'down', ...p }); } } return; }
   if (sit) { if (sit.console?.emu) sit.console.emu.setActive(true); return; }
   if (!controls.isLocked) { if ($('#menu').hidden) controls.lock(); return; }
   if (e.button !== 0) return;
@@ -1374,6 +1545,7 @@ async function buildWorld() {
         else if (o.kind === 'console') { it = createConsole(o.system, o.key); it.group.position.fromArray(o.pos || [0, 0, 0]); it.group.updateMatrixWorld(true); if (it.plugItem) { dropPlug(it); homePads(it, true); } }
         else if (o.kind === 'sleeve') { it = await createSleeve(o.rec, o.key); it.hasRecord = o.hasRecord; }
         else if (o.kind === 'record') it = createRecord(o.rec);
+        else if (o.kind === 'modem') it = createModem(o.key);
         else continue;
       }
       if (o.pos) {
@@ -1403,6 +1575,12 @@ async function buildWorld() {
     else if (!o || o.plug === undefined) autoPlug(con);
     // a controller the saved room doesn't know (e.g. a package added ports): lay them all out again so they don't overlap
     if (o) { homePads(con, con.pads.some((p) => !saved.has(p.key))); if (!con.plug && !saved.has(con.plugItem.key)) dropPlug(con); }
+  }
+  // a dial-up modem on top of each built-in TV (except the flat panel)
+  for (const tv of tvs.filter((t) => /:default$/.test(t.key) && t.model !== 'panel16')) {
+    const key = 'modem:' + tv.key;
+    if (items.some((i) => i.key === key) || saved.has(key)) continue;
+    putOnTV(createModem(key), tv);
   }
   for (const tv of tvs) {
     let src = tv._savedSource;
@@ -1611,8 +1789,9 @@ function renderQuick() { const el = $('#quick'); if (!el) return; el.innerHTML =
 function renderSpawn() {
   const tvBtns = Object.entries(M.TV_MODELS).map(([k, v]) => `<button data-tv="${k}">📺 ${esc(HW.nameFor('tvs', k, v.name))}</button>`).join('');
   const conBtns = Object.entries(SYSTEMS).map(([k, v]) => `<button data-con="${k}">${{ handheld: '🕹', cabinet: '👾' }[HW.HARDWARE[k]?.kind] || '🎮'} ${esc(HW.nameFor('consoles', k, v.label))}</button>`).join('');
-  $('#spawn-list').innerHTML = `<h3>TVs</h3>${tvBtns}<h3>Consoles</h3>${conBtns}<h3>Room</h3><button id="reset-room">Reset room layout</button>`;
+  $('#spawn-list').innerHTML = `<h3>TVs</h3>${tvBtns}<h3>Consoles</h3>${conBtns}<h3>Internet</h3><button data-modem="1">📞 Dial-up modem (put it on top of a TV)</button><h3>Room</h3><button id="reset-room">Reset room layout</button>`;
   $('#spawn-list').querySelectorAll('[data-tv]').forEach((b) => b.onclick = () => { const tv = createTV(b.dataset.tv); setTVSource(tv, channels.length ? 'ch:0' : SOURCE_AV, { force: true }); hold(tv); toggleMenu(false); toast('Click a floor or table to place the TV.'); });
+  $('#spawn-list').querySelector('[data-modem]').onclick = () => { const m = createModem(); hold(m); toggleMenu(false); toast('Click the top of a TV to set the modem on it, then click the modem to dial up.'); };
   $('#spawn-list').querySelectorAll('[data-con]').forEach((b) => b.onclick = () => { const c = createConsole(b.dataset.con); hold(c); toggleMenu(false); toast('Place it near a TV: its AV cable plugs into the nearest free input. Grab the plug to move it.'); });
   $('#reset-room').onclick = async () => { if (!confirm('Reset every object to its default position?')) return; localStorage.removeItem('retroden.room'); if (helper.ok) await helper.post('/api/state', {}); location.reload(); };
 }
@@ -1845,6 +2024,8 @@ const xr = setupXR({
   api: {
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith,
+    webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
+    webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
     hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
     clearSit: () => { if (sit?.console?.emu) { sit.console.emu.setActive(false); sit.console.emu.setGamepad(false); } sit = null; $('#sit-hud').hidden = true; },
     poseHeldDesktop: (item) => { poseHeld(item); rebuildTargets(); },
@@ -1873,6 +2054,22 @@ const xr = setupXR({
     comfort: () => settings,
     setComfort: (k, v) => xr.setComfort(k, v),
     exitVR: () => xr.exit(),
+    web: () => { // the web TV you're sitting at or last looked at
+      const tv = (sit?.tv?.web && sit.tv) || (lastTV?.web && lastTV) || tvs.find((t) => t.web && t.source === SOURCE_WEB);
+      if (!tv) return null;
+      const browsing = sit?.tv === tv && sit.kind === 'browse';
+      return {
+        note: `${tv.m.name} · ${tv.web.title || tv.web.url || 'online'}`,
+        controls: [
+          ...(browsing ? [] : [{ label: 'Sit and browse this TV', fn: () => enterSit(tv, 'browse'), close: true }]),
+          { label: '◀ Back', fn: () => webTV.nav(tv, 'back') }, { label: '▶ Forward', fn: () => webTV.nav(tv, 'forward') },
+          { label: '⟳ Reload', fn: () => webTV.nav(tv, 'reload') },
+          { label: 'Hang up', sub: 'Disconnect', fn: () => tv.webModem && hangUp(tv.webModem), close: true },
+        ],
+        bookmarks: bookmarks(),
+        open: (url) => { webTV.nav(tv, 'go', url); if (!browsing) enterSit(tv, 'browse'); },
+      };
+    },
     drive: () => helper.mac ? null : GD.inApp()
       ? { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · how to renew` : 'How to connect Google Drive', note: 'Sign in from the Quest Browser, then open the app from there.' }
       : { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · renew` : 'Connect Google Drive', note: 'Google sign-in happens outside VR; you come straight back in afterwards.' },
@@ -1898,6 +2095,7 @@ function frame() {
     held.group.rotation.set(base, heldRot, 0);
   }
   for (const tv of tvs) updateTV(tv, now, camera.position);
+  updateModems(now, camera.position);
   updateHardware(now);
   updateBlow(dt);
   updateTurntable(dt);
@@ -2011,5 +2209,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

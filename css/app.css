@@ -84,3 +84,9 @@ h3.sec { margin: 16px 0 8px; font-size: 12px; color: var(--acc); text-transform:
 .set .wifi-steps b { color: var(--text); user-select: all; }
 .set .wifi-code { font-size: 22px; letter-spacing: 4px; }
 .set a.btn { display: inline-block; margin: 4px 6px 0 0; padding: 6px 12px; border-radius: 6px; background: #2a2a33; color: var(--text); text-decoration: none; font-size: 13px; }
+#web-bar { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); z-index: 7; display: flex; gap: 6px; align-items: center; background: rgba(12,10,16,.88); padding: 6px 8px; border-radius: 10px; border: 1px solid #3c3450; width: min(900px, 94vw); }
+#web-bar input { flex: 1; min-width: 120px; font-size: 13px; padding: 6px 8px; border-radius: 6px; border: 1px solid #3c3450; background: #0b0910; color: var(--text); }
+#web-bar select { max-width: 150px; font-size: 13px; }
+#web-bar button { padding: 5px 9px; }
+#web-bar button:disabled { opacity: .35; cursor: default; }
+#web-bar .hang { background: #5a1d22; border-color: #7a2a30; }

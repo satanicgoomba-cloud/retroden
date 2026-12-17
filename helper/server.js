@@ -10,8 +10,9 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
+const { createWeb } = require('./web.js');
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -477,7 +478,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi'], wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
@@ -506,6 +507,15 @@ async function handle(req, res, wifi) {
         if (req.method === 'POST') { await fsp.writeFile(ROOM_FILE, JSON.stringify(await readBody(req))); return send(res, 200, { ok: true }); }
         try { return send(res, 200, JSON.parse(await fsp.readFile(ROOM_FILE, 'utf8'))); } catch { return send(res, 200, {}); }
       case '/file': return await serveFile(req, res, u);
+      case '/web/host': // the hidden Chrome's capture page; only that Chrome loads it
+        if (wifi) return send(res, 404, { error: 'not found' });
+        return send(res, 200, web.HOST_PAGE, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      case '/api/web/open': case '/api/web/offer': case '/api/web/answer': case '/api/web/input': case '/api/web/nav': case '/api/web/state': case '/api/web/close': {
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+        const b = await readBody(req).catch(() => ({}));
+        try { return send(res, 200, await web[u.pathname.slice(9)](b)); }
+        catch (e) { return send(res, e.code === 404 ? 404 : 500, { error: String(e.message || e) }); }
+      }
       case '/': return send(res, 200, 'RetroDen helper ' + VERSION + ' is running. Open the RetroDen web app.');
       default: return send(res, 404, { error: 'not found' });
     }
@@ -514,6 +524,11 @@ async function handle(req, res, wifi) {
     if (!res.headersSent) send(res, 500, { error: String(err.message || err) });
   }
 }
+
+// ---------- TV micro browsers (helper/web.js) ----------
+const web = createWeb({ stateDir: STATE_DIR, helperUrl: () => `http://127.0.0.1:${config.port}`, chromeApp: () => config.chromeApp || '/Applications/Google Chrome.app' });
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { web.stop(); process.exit(0); });
+process.on('exit', () => web.stop());
 
 // ---------- Quest over Wi-Fi ----------
 // An HTTPS server on the local network that serves the RetroDen site itself plus the same API,

@@ -504,6 +504,24 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       if (bothGripT > 1) { bothGripT = 0; api.exitSit(); }
       // letting go of the grip still puts down what that hand carried in
       for (const h of hands) if (up(h, 'grip') && h.holding) release(h);
+      if (sit.kind === 'browse' && sit.tv.web) { // a web TV: the lasers are the mouse, the right stick scrolls
+        for (const h of hands) {
+          if (!h.src) continue;
+          if (menuOpen && menu.isHovering?.(h.index)) { if (down(h, 'trigger')) menu.handleSelect(h.index); continue; }
+          const p = h.webPoint;
+          if (p && (h.webMoved || 0) + 0.033 < performance.now() / 1000) { h.webMoved = performance.now() / 1000; api.webSend(sit.tv, { t: 'move', b: h.btn.trigger ? 1 : 0, ...p }); }
+          if (p && down(h, 'trigger')) { api.webSend(sit.tv, { t: 'down', ...p }); pulse(h.src, 0.3, 15); }
+          if (up(h, 'trigger')) api.webSend(sit.tv, { t: 'up', ...(p || h.lastWebPoint || { x: 0.5, y: 0.5 }) });
+          if (p) h.lastWebPoint = p;
+        }
+        const ry = menuOpen ? 0 : R?.axes[1] || 0;
+        if (Math.abs(ry) > 0.25) api.webSend(sit.tv, { t: 'wheel', ...(R?.webPoint || { x: 0.5, y: 0.5 }), dx: 0, dy: ry * 900 * dt });
+        if ((R && down(R, 'b')) || (L && down(L, 'b'))) api.exitSit();
+        if (R && down(R, 'a')) api.webNav(sit.tv, 'back');
+        if (L && down(L, 'stick')) toggleMenu();
+        const lx = L?.axes[0] || 0, ly = L?.axes[1] || 0;
+        if (Math.hypot(lx, ly) > 0.6 && !menuOpen) api.exitSit();
+      }
       if (sit.kind === 'watch') {
         const rx = menuOpen ? 0 : R?.axes[0] || 0; // the menu owns the right stick (scrolling)
         if (Math.abs(rx) > 0.7 && chanArmed) { chanArmed = false; api.cycleChannel(sit.tv, rx > 0 ? 1 : -1); pulse(R?.src, 0.3, 15); }
@@ -611,6 +629,19 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         const p = h.ray.hit.point; pos.setXYZ(1, p.x, p.y, p.z); pos.needsUpdate = true;
         h.laser.geometry.computeBoundingSphere();
         h.laser.visible = h.dot.visible = true; h.dot.position.copy(p);
+      }
+      // sitting at a web TV: the laser points at the page
+      h.webPoint = null;
+      if (sit?.kind === 'browse' && sit.tv.web && !menuHover) {
+        const hit = api.webHit(sit.tv, r.origin, r.direction);
+        if (hit) {
+          h.webPoint = hit.page;
+          h.laser.material.color.setHex(h.btn.trigger ? 0xffb000 : 0x37c6ff);
+          const pos = h.laser.geometry.attributes.position;
+          pos.setXYZ(0, r.origin.x, r.origin.y, r.origin.z); pos.setXYZ(1, hit.point.x, hit.point.y, hit.point.z); pos.needsUpdate = true;
+          h.laser.geometry.computeBoundingSphere();
+          h.laser.visible = h.dot.visible = true; h.dot.position.copy(hit.point);
+        }
       }
       // hover haptics
       const hk = h.near?.item || (touch ? touch.item.key + ':' + touch.mesh.name : null) || h.ray?.item || null;

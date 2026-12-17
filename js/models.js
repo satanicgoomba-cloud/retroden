@@ -572,6 +572,36 @@ export function makeTurntable() {
   return { group: g, platter, recordMount, arm: pivot, button, led };
 }
 
+// external dial-up modem (late-90s desktop style, original design): sits on top of a TV and puts it online
+export const MODEM_LEDS = ['HS', 'AA', 'CD', 'OH', 'RD', 'SD', 'TR', 'MR'];
+export function makeModem() {
+  const g = new THREE.Group();
+  const shell = plastic(0xd9d3c4, 0.5), dark = plastic(0x2a2a2e, 0.4);
+  rbox(0.24, 0.036, 0.16, 0.008, shell, 0, 0.018, 0, g);
+  const top = rbox(0.232, 0.012, 0.12, 0.005, shell, 0, 0.04, -0.012, g); top.rotation.x = -0.06; // raised lid
+  const panel = box(0.2, 0.016, 0.004, dark, 0, 0.022, 0.081, g); panel.name = 'panel';
+  // front label strip with the LED names
+  const labels = canvasTex(512, 48, (c, w, h) => {
+    c.fillStyle = '#2a2a2e'; c.fillRect(0, 0, w, h); c.fillStyle = '#c9c4b6'; c.font = 'bold 20px Arial'; c.textAlign = 'center';
+    MODEM_LEDS.forEach((n, i) => c.fillText(n, 40 + i * 62, 40));
+  }, 'modem-labels');
+  const strip = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.0055), new THREE.MeshStandardMaterial({ map: labels, roughness: 0.6 }));
+  strip.position.set(0, 0.0165, 0.0831); g.add(strip);
+  const leds = MODEM_LEDS.map((n, i) => {
+    const m = new THREE.MeshStandardMaterial({ color: 0x220800, emissive: n === 'MR' ? 0x30ff50 : 0xff5020, emissiveIntensity: 0, roughness: 0.3 });
+    const l = cyl(0.0035, 0.0035, 0.004, m, -0.0844 + i * 0.0242, 0.0255, 0.0835, g, 10); l.rotation.x = Math.PI / 2;
+    return { name: n, mat: m };
+  });
+  // speaker grille slots on the lid, a little brand-free badge, rubber feet
+  for (let i = 0; i < 6; i++) box(0.05, 0.0012, 0.004, dark, 0.07, 0.0465 - i * 0.0007, -0.04 + i * 0.01, g).rotation.x = -0.06;
+  box(0.05, 0.0015, 0.012, plastic(0x6c6a64), -0.07, 0.0468, -0.03, g).rotation.x = -0.06;
+  for (const [x, z] of [[-0.1, -0.06], [0.1, -0.06], [-0.1, 0.06], [0.1, 0.06]]) cyl(0.008, 0.008, 0.003, dark, x, 0.0015, z, g, 10);
+  // phone cord out the back
+  const cord = cyl(0.0025, 0.0025, 0.08, plastic(0xcfc8b6), 0.08, 0.012, -0.11, g, 8); cord.rotation.x = Math.PI / 2;
+  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  return { group: g, leds, name: 'Dial-up modem' };
+}
+
 export function makeRecord(labelTex) {
   const g = new THREE.Group();
   const grooves = canvasTex(512, 512, (c, w, h) => {

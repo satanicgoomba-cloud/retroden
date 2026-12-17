@@ -107,7 +107,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   const menu = new Panel(1.0, 0.9, 1000);
   const toastPanel = new Panel(0.9, 0.44, 1001);
   let open_ = false, tab = 'games', status = '', sysFilter = '', chipOff = 0, refreshT = 0;
-  const scroll = { games: 0, live: 0, room: 0 };
+  const scroll = { games: 0, live: 0, room: 0, web: 0 };
   let hoverIds = new Set();
   const toasts = [];
 
@@ -140,7 +140,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   };
 
   /* ---------------- drawing ---------------- */
-  const TABS = [['games', 'Games'], ['live', 'Live TV'], ['room', 'Room'], ['comfort', 'Comfort'], ['exit', 'Exit VR']];
+  const TABS = [['games', 'Games'], ['live', 'Live TV'], ['web', 'Web'], ['room', 'Room'], ['comfort', 'Comfort'], ['exit', 'Exit VR']];
   const LIST_ROWS = 5, ROW_H = 66;
 
   function frame(g, p) {
@@ -277,6 +277,17 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       'No live channels yet. Add channels from the Live TV tab on the desktop.', '');
   }
 
+  // web TVs (dial-up modems): bookmarks plus back / forward / hang up for the TV you're at
+  function drawWeb(g, p) {
+    const w = safe(() => data.web?.(), null);
+    if (!w) { drawList(g, p, 'web', [], 'Put a dial-up modem on top of a TV and click it to go online (the browsers run on the Mac).', ''); return; }
+    const rows = [
+      ...(w.controls || []).map((c) => ({ label: c.label, sub: c.sub || '', fn: () => { if (c.close) close(); safe(() => c.fn()); redraw(); } })),
+      ...(w.bookmarks || []).map((b) => ({ label: b.name, sub: 'Open', fn: () => { close(); safe(() => w.open(b.url)); } })),
+    ];
+    drawList(g, p, 'web', rows, '', w.note || '');
+  }
+
   function drawRoom(g, p) {
     const styles = safe(() => data.roomStyles() || [], []);
     drawList(g, p, 'room', styles.map((s) => ({ label: s.name, sub: s.active ? '✓ Active' : '', active: !!s.active, fn: () => { if (!s.active) safe(() => data.setRoomStyle(s.id)); } })),
@@ -327,6 +338,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     if (tab === 'games') drawGames(g, p);
     else if (tab === 'live') drawLive(g, p);
     else if (tab === 'room') drawRoom(g, p);
+    else if (tab === 'web') drawWeb(g, p);
     else if (tab === 'comfort') drawComfort(g, p);
     else drawExit(g, p);
   };
@@ -422,7 +434,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       const ax = c.gamepad?.axes;
       const sy = ax ? (ax.length >= 4 ? ax[3] : ax[1]) || 0 : 0;
       if ((c.handedness === 'right' || st.hit) && Math.abs(sy) > 0.35 && scroll[tab] !== undefined) {
-        const total = tab === 'games' ? gameList().list.length : tab === 'live' ? safe(() => data.channels().length, 0) : safe(() => data.roomStyles().length, 0);
+        const total = tab === 'games' ? gameList().list.length : tab === 'live' ? safe(() => data.channels().length, 0) : tab === 'web' ? safe(() => { const w = data.web?.(); return w ? (w.controls || []).length + (w.bookmarks || []).length : 0; }, 0) : safe(() => data.roomStyles().length, 0);
         const rows = tab === 'games' ? LIST_ROWS : 6;
         scrollBy(tab, Math.sign(sy) * (Math.abs(sy) - 0.3) * dt * 12, total, rows);
       }
