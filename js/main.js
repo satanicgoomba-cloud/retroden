@@ -6,6 +6,7 @@ import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './system
 import { EmuInstance, captureWindowTexture } from './emu.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
+import { setupXR } from './xr.js';
 
 const $ = (s) => document.querySelector(s);
 const VERSION = '1.2.0';
@@ -22,7 +23,9 @@ const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1, tvFilter:
 const saveSettings = () => localStorage.setItem('retroden.settings', JSON.stringify(settings));
 
 // ============================================================ toasts / hint
+let toastHook = null; // VR mirrors toasts into the headset
 function toast(msg, err, ms = 3800) {
+  toastHook?.(msg, err);
   const d = document.createElement('div'); d.className = 'toast' + (err ? ' err' : ''); d.textContent = msg;
   $('#toasts').appendChild(d); setTimeout(() => d.remove(), ms);
 }
@@ -694,7 +697,7 @@ function updateBlow(dt) {
   let level = keys.KeyB ? 1 : 0;
   if (b.mic) { b.mic.an.getFloatTimeDomainData(b.mic.buf); let sum = 0; for (const v of b.mic.buf) sum += v * v; level = Math.max(level, Math.sqrt(sum / b.mic.buf.length) / 0.12); }
   if (level >= 1) b.amt += dt / 0.7;
-  b.cart.group.position.x = 0.08 + (level >= 1 ? (Math.random() - 0.5) * 0.006 : 0); // shake while you blow
+  if (!xr.on) b.cart.group.position.x = 0.08 + (level >= 1 ? (Math.random() - 0.5) * 0.006 : 0); // shake while you blow
   showBlow(level >= 1 ? 'Pfffff…' : b.mic ? 'Blow into your microphone… (or hold B)' : 'Hold B to blow…', Math.min(1, b.amt));
   if (b.amt >= 1) {
     b.cart.dusty = false; b.cart.checked = true; stopBlow();
@@ -972,16 +975,19 @@ async function updateTurntable(dt) {
 // ============================================================ holding / placing
 let held = null, heldRot = 0;
 function hold(item) {
-  if (held && held !== item) returnOrDrop(held);
+  if (held && held !== item) { if (xr.on) xr.drop(held); else returnOrDrop(held); }
   held = item; item.held = true; heldRot = 0;
-  camera.add(item.group);
+  if (!xr.attach(item)) poseHeld(item); // in VR the item goes into the hand that grabbed it
   if (item.kind === 'plug' && item.console.plug) unplug(item.console, true);
+  rebuildTargets();
+}
+function poseHeld(item) {
+  camera.add(item.group);
   const cab = item.kind === 'console' && item.m.kind === 'cabinet', hh = item.kind === 'console' && item.m.kind === 'handheld';
   const big = item.kind === 'tv' || item.kind === 'turntable' || cab;
   const dist = cab ? 1.7 : item.kind === 'tv' ? 1.3 : hh ? 0.26 : item.kind === 'console' ? 0.55 : item.kind === 'pad' ? 0.34 : item.kind === 'sleeve' || item.kind === 'record' ? 0.5 : 0.32;
   item.group.position.set(big || hh ? 0 : 0.08, cab ? -1.5 : big ? -0.6 : hh ? -0.075 : item.kind === 'pad' ? -0.16 : -0.1, -dist);
   item.group.rotation.set(item.kind === 'record' ? 1.1 : 0.12, item.kind === 'cart' && item.dims ? 0 : 0, 0);
-  rebuildTargets();
 }
 function placeAt(item, pos, rotY) {
   scene.add(item.group); item.held = false;
@@ -1006,8 +1012,8 @@ const ray = new THREE.Raycaster(); ray.far = 3.6;
 const _v1 = new THREE.Vector3(), _n = new THREE.Vector3();
 let target = null; // { item, hit, normal }
 
-function pick() {
-  ray.setFromCamera(new THREE.Vector2(0, 0), camera);
+function pick(origin, dir) { // screen centre, or a ray (a VR controller)
+  if (origin) ray.set(origin, dir); else ray.setFromCamera(new THREE.Vector2(0, 0), camera);
   const hits = ray.intersectObjects(rayTargets, true);
   for (const h of hits) {
     if (!h.object.visible || h.object.name === 'glass') continue;
@@ -1115,6 +1121,7 @@ function actionsFor(t) {
   }
   return A;
 }
+function actionsFree(t) { const h = held; held = null; try { return actionsFor(t); } finally { held = h; } } // what an empty hand can do
 function isArm(o) { while (o) { if (o.name === 'arm') return true; o = o.parent; } return false; }
 
 function renderHint() {
@@ -1170,6 +1177,7 @@ function exitSit() {
 }
 function updateSit(dt) {
   if (!sit) return;
+  if (xr.on) { if (sit.back) sit = null; return; } // in VR the head is yours: xr.js moves the room around you instead
   sit.t = Math.min(1, sit.t + dt * 2.2);
   const e = sit.t < 0.5 ? 2 * sit.t * sit.t : 1 - Math.pow(-2 * sit.t + 2, 2) / 2;
   camera.position.lerpVectors(sit.from, sit.to, e);
@@ -1260,7 +1268,7 @@ function serialize() {
     if (it.held && it !== held) continue;
     const o = { key: it.key, kind: it.kind };
     const g = it.group;
-    if (!it.inConsole && !it.onTurntable && g.parent === scene) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
+    if (!it.inConsole && !it.onTurntable && g.parent === scene && !it.held) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
     else if (it === held && !sit && !(it.kind === 'cart' && it.home)) { o.pos = [+camera.position.x.toFixed(4), +groundAt(camera.position).toFixed(4), +camera.position.z.toFixed(4)]; o.rotY = 0; } // in hand: drop it where you stand (shelved carts just go back to their shelf)
     if (it.kind === 'cart' && it.offShelf && !it.home && !g.visible && !it.inConsole) continue; // didn't fit on the shelves and never taken out
     if (it.kind === 'tv') { o.model = it.model; o.source = it.source; o.filter = it.filter; o.sourceName = it.source.startsWith('ch:') ? channels[+it.source.slice(3)]?.name : it.source.startsWith('show:') ? shows[+it.source.slice(5)]?.name : null; }
@@ -1791,15 +1799,54 @@ function updateChips() {
   $('#st-mode').textContent = settings.emuMode === 'native' ? 'Native RetroArch' : 'Browser cores';
 }
 
+// ============================================================ VR (WebXR)
+const xr = setupXR({
+  renderer, scene, camera, settings, saveSettings,
+  api: {
+    room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
+    pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith,
+    hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
+    clearSit: () => { if (sit?.console?.emu) { sit.console.emu.setActive(false); sit.console.emu.setGamepad(false); } sit = null; $('#sit-hud').hidden = true; },
+    poseHeldDesktop: (item) => { poseHeld(item); rebuildTargets(); },
+    isBlowing: () => !!blowing, helperOk: () => helper.ok, systemLabel: (s) => SYSTEMS[s]?.label || s,
+    toast, setToastHook: (fn) => { toastHook = fn; },
+    unlockAudio: () => { userInteracted = true; ensureAudio(); },
+    onSessionStart: () => {
+      userInteracted = true; ensureAudio();
+      if (controls.isLocked) controls.unlock();
+      $('#start').hidden = true; $('#menu').hidden = true;
+      for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
+    },
+    onSessionEnd: () => { if (!sit) showStart(true); },
+  },
+  menuData: {
+    games: () => games,
+    systemLabel: (s) => SYSTEMS[s]?.label || s,
+    takeGame: (c) => { if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); },
+    playGame: (c) => quickPlay(c),
+    channels: () => [
+      ...channels.map((c, i) => ({ label: `CH ${chNum(i)} · ${c.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'ch:' + i); sitAt(t); } } })),
+      ...shows.map((s, i) => ({ label: `On demand · ${s.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'show:' + i); sitAt(t); } } })),
+    ],
+    roomStyles: () => [['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([id, name]) => ({ id, name, active: id === (activeRoomStyle()?.id || '') })),
+    setRoomStyle: (id) => { settings.roomStyle = id; saveSettings(); xr.markReenter(); location.reload(); },
+    comfort: () => settings,
+    setComfort: (k, v) => xr.setComfort(k, v),
+    exitVR: () => xr.exit(),
+  },
+});
+xr.boot(); // ?vr=1 / "Back to VR": ask for the session now, while the launch's user activation is fresh (the room loads behind it)
+
 // ============================================================ loop
 const clock = new THREE.Clock();
 let labelTick = 0;
 function frame() {
   const dt = Math.min(0.05, clock.getDelta());
   const now = performance.now();
+  if (xr.on) xr.update(dt);
   move(dt); updateSit(dt);
-  if (controls.isLocked && !sit) target = pick(); else target = null;
-  if (held) {
+  if (controls.isLocked && !sit) target = pick(); else target = xr.on ? xr.target : null;
+  if (held && !xr.on) {
     const base = held.kind === 'record' ? 1.1 : held.kind === 'console' && held.m.kind === 'handheld' ? -0.15 : 0.12;
     held.group.rotation.set(base, heldRot, 0);
   }
@@ -1823,7 +1870,6 @@ function frame() {
     }
   }
   renderer.render(scene, camera);
-  requestAnimationFrame(frame);
 }
 
 // ============================================================ boot
@@ -1869,6 +1915,7 @@ function frame() {
   if (helper.ok) setTimeout(pollDurations, 90000);
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
-  frame();
+  renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
+  xr.libraryReady();
   if (location.hash === '#debug') window.RD = { blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, get held() { return held; } };
 })();

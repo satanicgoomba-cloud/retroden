@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RetroDen</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='6' y='12' width='52' height='38' rx='8' fill='%23222'/><rect x='12' y='17' width='34' height='28' rx='5' fill='%2337c6ff'/><circle cx='52' cy='22' r='3' fill='%23ffb000'/><circle cx='52' cy='32' r='3' fill='%23ffb000'/></svg>">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#050407">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/app.css">
 <script type="importmap">
 { "imports": {
@@ -29,12 +32,14 @@
     <h1>RETRO<span>DEN</span></h1>
     <p class="sub">Your games, your Drive, your records, in one room.</p>
     <button id="enter" class="big">Click to enter</button>
+    <button id="enter-vr" class="big vr" hidden>Enter VR</button>
     <div id="quick"></div>
     <div class="keys">
       <div><b>WASD</b> move · <b>Mouse</b> look · <b>Shift</b> run · <b>C</b> crouch</div>
       <div><b>Click</b> pick up / place / insert / press · <b>E</b> use (power, sit at TV, slide record out)</div>
       <div><b>G</b> grab big things (TVs, consoles, turntable) · <b>R</b>/wheel rotate held · <b>Q</b> put back</div>
       <div><b>[ ]</b> flip channels on the TV you're looking at · <b>Tab</b> menu (games, Live TV guide, records) · <b>Esc</b> pause / stand up</div>
+      <div class="vr-keys"><b>VR:</b> <b>Grip</b> grab / let go · <b>Trigger</b> press · <b>A/X</b> use · <b>Left stick</b> walk · <b>Right stick</b> turn, push ↑/↓ to teleport · <b>Y</b> hold or <b>left stick click</b> menu</div>
     </div>
     <div id="helper-warning" hidden class="warn"></div>
   </div>

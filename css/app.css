@@ -30,6 +30,10 @@ button { font: inherit; color: var(--text); background: #2a2436; border: 1px sol
 button:hover { background: #352d45; }
 button.big { font-size: 18px; font-weight: 700; padding: 14px 34px; background: var(--acc); color: #1a1000; border: 0; }
 button.pri { background: var(--acc); color: #1a1000; border: 0; font-weight: 700; }
+button.big.vr { margin-left: 10px; background: var(--acc2, #37c6ff); color: #04121a; }
+button.big.vr[hidden] { display: none; }
+.vr-keys { display: none; }
+body.xr-ok .vr-keys { display: block; }
 .keys { margin-top: 22px; color: var(--mute); font-size: 13px; display: grid; gap: 4px; }
 .keys b { color: var(--text); }
 .warn { margin-top: 18px; text-align: left; background: #2a1a10; border: 1px solid #6a4020; border-radius: 10px; padding: 12px 14px; font-size: 13px; }
