@@ -20,10 +20,12 @@ const TREE_KEY = 'https://retroden.invalid/gdrive/tree.json';
 const TOKEN_KEY = 'https://retroden.invalid/gdrive/token';
 // Your own Google client, shared with Slicewave (not a secret: it's in every Google sign-in link).
 const DEFAULT_CLIENT = '158609929298-n1v7h8gm0h3oa5hi9bicu5ep7sfe2e3e.apps.googleusercontent.com';
+// Your RetroDen library folder, pre-filled so the Quest needs no typing. It stays private: only your Google login can read it.
+const DEFAULT_FOLDER = '18wTgPs6KKwb4-bGJQ_6Yuuf79Fl9hrdk';
 export const APP_PKGS = { vr: 'io.retroden.quest', window: 'io.retroden.quest.window' };
 
 const stored = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
-const read = () => { const c = stored(); return { ...c, clientId: c.clientId || DEFAULT_CLIENT }; };
+const read = () => { const c = stored(); return { ...c, clientId: c.clientId || DEFAULT_CLIENT, folder: c.folder || DEFAULT_FOLDER }; };
 const patch = (p) => { const c = { ...stored(), ...p }; localStorage.setItem(KEY, JSON.stringify(c)); return read(); };
 
 export const config = () => read();
@@ -191,7 +193,7 @@ export async function refresh(onProgress = () => {}) {
   // small text files the library needs to read: .cue sheets, archive.org channel lists, package.json
   const old = tree?.texts || {};
   const texts = {};
-  const want = Object.keys(files).filter((p) => /\.cue$/i.test(p) || (/^(Channels|TV)\/[^/]+\.(txt|json)$/i.test(p)) || /^Packages\/[^/]+\/package\.json$/i.test(p));
+  const want = Object.keys(files).filter((p) => /\.cue$/i.test(p) || (/(^|\/)(Channels|TV)\/[^/]+\.(txt|json)$/i.test(p)) || /(^|\/)Packages\/[^/]+\/package\.json$/i.test(p));
   await Promise.all(want.map(async (p) => {
     if (files[p].size > 2e6) return;
     const key = files[p].id + ':' + files[p].size;
@@ -204,8 +206,16 @@ export async function refresh(onProgress = () => {}) {
 }
 
 // ---- the same answers the Mac helper gives, built from the tree
-const pickDir = (names) => names.find((n) => Object.keys(tree.files).some((p) => p.startsWith(n + '/'))) || names[0];
-const dirs = () => ({ games: pickDir(['ROMs', 'Roms', 'Games']), tv: pickDir(['Channels', 'TV']), shows: pickDir(['Shows']), custom: 'Custom', packages: pickDir(['Packages']) });
+const has = (dir) => Object.keys(tree.files).some((p) => p.startsWith(dir + '/'));
+const TOPS = ['ROMs', 'Roms', 'Games', 'Channels', 'TV', 'Shows'];
+// The library may sit one folder down (e.g. the whole "RetroDen Library" folder uploaded inside the shared folder)
+function libBase() {
+  if (TOPS.some(has)) return '';
+  const firsts = [...new Set(Object.keys(tree.files).filter((p) => p.includes('/')).map((p) => p.split('/')[0]))];
+  return (firsts.find((f) => TOPS.some((t) => has(f + '/' + t))) || '') ;
+}
+const pickDir = (b, names) => { const pre = b ? b + '/' : ''; return pre + (names.find((n) => has(pre + n)) || names[0]); };
+const dirs = () => { const b = libBase(); return { games: pickDir(b, ['ROMs', 'Roms', 'Games']), tv: pickDir(b, ['Channels', 'TV']), shows: pickDir(b, ['Shows']), custom: pickDir(b, ['Custom']), packages: pickDir(b, ['Packages']) }; };
 const under = (dir) => Object.keys(tree.files).filter((p) => p.startsWith(dir + '/')).map((p) => p.slice(dir.length + 1)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 const VIDEO = new Set(['mp4', 'm4v', 'mov', 'webm', 'ogv']); // played as-is; other formats need the Mac helper to convert them
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
@@ -272,7 +282,7 @@ function packages() {
     if (!t) { out.push({ folder, error: 'no package.json' }); continue; }
     try { out.push({ folder, json: JSON.parse(t.text) }); } catch (e) { out.push({ folder, error: 'package.json: ' + e.message }); }
   }
-  return { packages: out, dir: 'Google Drive › RetroDen › ' + d.packages };
+  return { packages: out, dir: 'Google Drive › ' + d.packages };
 }
 
 /** helper.get() for Drive mode: the same paths the Mac helper answers. */
@@ -280,7 +290,7 @@ export function get(p) {
   if (!tree) throw new Error('Drive library not loaded');
   const d = dirs();
   switch (p) {
-    case '/api/status': return { ok: true, app: 'retroden-drive', version: 'Google Drive', config: { gamesDir: 'Google Drive › RetroDen › ' + d.games, tvDir: 'Google Drive › RetroDen › ' + d.tv, customDir: 'Google Drive › RetroDen › Custom' }, driveDetected: true, features: ['shows', 'packages'] };
+    case '/api/status': return { ok: true, app: 'retroden-drive', version: 'Google Drive', config: { gamesDir: 'Google Drive › ' + d.games, tvDir: 'Google Drive › ' + d.tv, customDir: 'Google Drive › ' + d.custom }, driveDetected: true, features: ['shows', 'packages'] };
     case '/api/library': return library();
     case '/api/channels': return channels();
     case '/api/shows': return shows();
