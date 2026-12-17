@@ -7,6 +7,7 @@ import { EmuInstance, captureWindowTexture } from './emu.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 import { setupXR } from './xr.js';
+import * as GD from './gdrive.js';
 
 const $ = (s) => document.querySelector(s);
 const VERSION = '1.2.0';
@@ -17,9 +18,17 @@ const helper = {
   base: window.RETRODEN_HELPER || localStorage.getItem('retroden.helper') || 'http://127.0.0.1:7777',
   viaWifi: !!window.RETRODEN_HELPER,
   ok: false, status: null,
-  async get(p) { const r = await fetch(this.base + p); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json(); },
-  async post(p, b) { const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json(); },
-  file(root, path) { return `${this.base}/file?root=${root}&path=${encodeURIComponent(path)}`; },
+  drive: false, // no Mac helper: the library comes from your Google Drive (js/gdrive.js)
+  get mac() { return this.ok && !this.drive; }, // things only the Mac helper does: archive.org relay, native RetroArch, room sync
+  async get(p) {
+    if (this.drive) return p === '/api/state' ? null : GD.get(p);
+    const r = await fetch(this.base + p); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json();
+  },
+  async post(p, b) {
+    if (this.drive) return p === '/api/state' ? { ok: true } : { error: 'Change this on the Mac' };
+    const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json();
+  },
+  file(root, path) { return this.drive ? GD.fileUrl(root, path) : `${this.base}/file?root=${root}&path=${encodeURIComponent(path)}`; },
 };
 const settings = Object.assign({ emuMode: 'browser', fov: 70, sens: 1, tvFilter: 'auto', tvAudio: 'spatial', tvRadius: 7, dustyCarts: true, vinylAudio: 'proximity', vinylRadius: 6, autoCacheRoms: true }, JSON.parse(localStorage.getItem('retroden.settings') || '{}'));
 const saveSettings = () => localStorage.setItem('retroden.settings', JSON.stringify(settings));
@@ -200,7 +209,7 @@ const extOf = (p) => (p.split('?')[0].split('.').pop() || '').toLowerCase();
 const NEEDS_TRANSCODE = new Set(['mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', '3gp']);
 
 function itemUrl(item, startAt = 0) {
-  if (item.source === 'ia') return helper.ok ? `${helper.base}/proxy?url=${encodeURIComponent(item.url)}` : item.url;
+  if (item.source === 'ia') return helper.mac ? `${helper.base}/proxy?url=${encodeURIComponent(item.url)}` : item.url;
   if (NEEDS_TRANSCODE.has(item.ext) && startAt > 1) return item.url + '&t=' + Math.floor(startAt);
   return item.url;
 }
@@ -302,7 +311,7 @@ function tuneLive(tv) {
   const ci = +tv.source.slice(3), ch = channels[ci];
   if (!ch) return;
   const ok = ch.items.filter((i) => !i.bad);
-  if (ch.kind === 'ia' && !helper.ok) { tv.waiting = true; return; }
+  if (ch.kind === 'ia' && !helper.mac) { tv.waiting = true; return; }
   if (!ok.length) {
     tv.waiting = true;
     if (tv.video) tv.video.pause();
@@ -630,7 +639,7 @@ async function powerConsole(con, on) {
       markDirty(); return;
     }
     if (settings.emuMode === 'native' || sys.nativeOnly) {
-      if (!g.file || !helper.ok) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
+      if (!g.file || !helper.mac) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the Mac helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
       if (!r.ok) { toast(r.error || 'Could not launch RetroArch', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       con.nativeLaunched = r.pid || true;
@@ -1295,7 +1304,7 @@ addEventListener('beforeunload', () => {
   if (!dirty) return;
   const s = JSON.stringify(serialize());
   localStorage.setItem('retroden.room', s);
-  if (helper.ok && navigator.sendBeacon) navigator.sendBeacon(helper.base + '/api/state', new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
+  if (helper.mac && navigator.sendBeacon) navigator.sendBeacon(helper.base + '/api/state', new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
 });
 
 async function loadState() { // newest of the helper's copy and this browser's
@@ -1529,7 +1538,7 @@ function renderLive() {
   const showRows = shows.map((s, i) => `<div class="item"><div class="grow"><div class="name">${esc(s.name)} <span class="tag">${s.kind === 'drive' ? 'Drive' : 'Internet Archive'}</span></div><div class="meta">${s.items.length ? s.items.length + ' episodes' : s.kind === 'ia' ? 'loads when you watch' : ''}</div></div>${s.custom ? `<button data-rmshow="${i}">✕</button>` : ''}<button class="pri" data-show="${i}">Watch</button></div>`).join('');
   const missing = IA_PRESETS.filter((p) => !(settings.iaChannels || []).some((c) => c.name === p.name));
   $('#live').innerHTML = `
-    <p class="meta">Live channels run off the clock: flip to one and you land mid-show, like real TV. Nothing needs to stay running except the helper, which relays Internet Archive video to the TVs.${helper.ok ? '' : ' <b style="color:#f88">The helper isn\'t connected, so Archive channels show static.</b>'} “Watch” tunes <b>${esc(tv ? tv.m.name : 'a TV')}</b>.</p>
+    <p class="meta">Live channels run off the clock: flip to one and you land mid-show, like real TV. Nothing needs to stay running except the helper, which relays Internet Archive video to the TVs.${helper.mac ? '' : ' <b style="color:#f88">The helper isn\'t connected, so Archive channels show static.</b>'} “Watch” tunes <b>${esc(tv ? tv.m.name : 'a TV')}</b>.</p>
     <h3 class="sec">Guide</h3><div class="list">${rows || '<p class="meta">No channels yet.</p>'}</div>
     <h3 class="sec">Add a live channel</h3>
     <div class="set">
@@ -1653,7 +1662,7 @@ SP.onSpotify(() => { updateChips(); if (!$('#menu').hidden && activeTab() === 'r
 // --- settings
 // Quest over Wi-Fi: the helper serves RetroDen on the home network so a headset can play your library without a cable
 function wifiHTML() {
-  if (!helper.ok) return '<p>Start the helper first.</p>';
+  if (!helper.mac) return '<p>Start the helper on the Mac first.</p>';
   const w = helper.status.wifi;
   if (!w) return '<p>Your helper is updating to support this. It refreshes itself within 30 minutes.</p>';
   const box = !w.enabled ? '' : w.error ? `<p><b>Couldn't start:</b> ${esc(w.error)}</p>` : !w.on ? '<p>Starting…</p>' : `
@@ -1681,15 +1690,16 @@ function renderSettings() {
   const redirect = location.origin + location.pathname;
   $('#settings').innerHTML = `<div class="set">
     <h3>Local helper</h3>
-    <p>${helper.ok ? `Connected · v${esc(helper.status.version)} · Drive ${helper.status.driveDetected ? 'detected' : '<b>not detected</b> (install Google Drive for desktop)'} · RetroArch ${helper.status.retroarch ? 'found' : 'missing'}` : '<b>Not running.</b> Install it once with this command in Terminal:'}</p>
+    <p>${helper.drive ? 'Not running on this device, so your library comes from Google Drive (below).' : helper.ok ? `Connected · v${esc(helper.status.version)} · Drive ${helper.status.driveDetected ? 'detected' : '<b>not detected</b> (install Google Drive for desktop)'} · RetroArch ${helper.status.retroarch ? 'found' : 'missing'}` : '<b>Not running.</b> Install it once with this command in Terminal:'}</p>
     ${helper.ok || helper.viaWifi ? '' : `<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>`}
-    ${helper.viaWifi ? `<p>You're connected to the Mac over Wi-Fi. Change folders and settings on the Mac.</p>` : `
+    ${helper.viaWifi ? `<p>You're connected to the Mac over Wi-Fi. Change folders and settings on the Mac.</p>` : helper.drive ? '' : `
     <label>Helper address<input id="s-helper" value="${esc(helper.base)}"></label>
     <label>Games folder (one subfolder per system, same as EmuVR)<input id="s-games" value="${esc(c.gamesDir || '')}"></label>
     <label>TV folder (each subfolder is a channel)<input id="s-tv" value="${esc(c.tvDir || '')}"></label>
     <label>Custom folder (Labels/&lt;System&gt;/&lt;rom&gt;.png, Posters/, Misc/wallpaper.png, floor.png)<input id="s-custom" value="${esc(c.customDir || '')}"></label>
     <button class="pri" id="s-save">Save folders &amp; reload</button>
     <h3>Quest over Wi-Fi</h3>${wifiHTML()}`}
+    ${helper.viaWifi ? '' : `<h3>Google Drive</h3>${driveHTML()}`}
     <h3>Room</h3>
     <label>Room style<select id="s-room">${[['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([v, t]) => `<option value="${esc(v)}" ${v === (activeRoomStyle()?.id || '') ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
     <p class="meta">Room styles come from model packages (a "rooms" section in package.json).</p>
@@ -1699,7 +1709,7 @@ function renderSettings() {
     <label><span><input type="checkbox" id="s-dusty" ${settings.dustyCarts ? 'checked' : ''}> Dusty cartridges: 1 in 5 cartridges won't boot the first time until you take them out and blow in them (microphone, or hold B)</span></label>
     <label><span><input type="checkbox" id="s-autocache" ${settings.autoCacheRoms ? 'checked' : ''}> Keep games under 128 MB in browser storage after the first play, so they load instantly next time</span></label>
     <label>Run games with<select id="s-mode"><option value="browser">RetroArch cores in the browser (every TV live at once)</option><option value="native">Native RetroArch app (window captured onto the TV)</option></select></label>
-    <p>Native mode launches /Applications/RetroArch.app with your installed cores (Online Updater → Core Downloader). Only one native game runs at a time. Wii and GameCube always run natively: in Dolphin.app if it's installed (real Wii Remotes over Bluetooth), otherwise RetroArch's Dolphin core. ${helper.ok ? `Dolphin.app: ${helper.status.dolphin ? 'found' : 'not installed'} · RetroArch Dolphin core: ${helper.status.dolphinCore ? 'installed' : 'not installed'}` : ''}</p>
+    <p>Native mode launches /Applications/RetroArch.app with your installed cores (Online Updater → Core Downloader). Only one native game runs at a time. Wii and GameCube always run natively: in Dolphin.app if it's installed (real Wii Remotes over Bluetooth), otherwise RetroArch's Dolphin core. ${helper.mac ? `Dolphin.app: ${helper.status.dolphin ? 'found' : 'not installed'} · RetroArch Dolphin core: ${helper.status.dolphinCore ? 'installed' : 'not installed'}` : ''}</p>
     <h3>Spotify</h3>
     <p>1) Open developer.spotify.com/dashboard → Create app. 2) Add Redirect URI <b>${esc(redirect)}</b>. 3) Tick “Web API” and “Web Playback SDK”. 4) Paste the Client ID here. Premium is required for playback.</p>
     <label>Spotify Client ID<input id="s-spid" value="${esc(SP.getClientId())}"></label>
@@ -1718,7 +1728,7 @@ function renderSettings() {
   $('#s-spid').onchange = (e) => SP.setClientId(e.target.value);
   $('#s-sens').oninput = (e) => { settings.sens = +e.target.value; controls.pointerSpeed = settings.sens; saveSettings(); };
   $('#s-fov').oninput = (e) => { settings.fov = +e.target.value; camera.fov = settings.fov; camera.updateProjectionMatrix(); saveSettings(); };
-  bindWifi();
+  bindWifi(); bindDrive();
   if ($('#s-save')) $('#s-save').onclick = async () => {
     const base = $('#s-helper').value.trim().replace(/\/$/, '');
     localStorage.setItem('retroden.helper', base); helper.base = base;
@@ -1863,6 +1873,8 @@ const xr = setupXR({
     comfort: () => settings,
     setComfort: (k, v) => xr.setComfort(k, v),
     exitVR: () => xr.exit(),
+    drive: () => helper.mac ? null : { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · renew` : 'Connect Google Drive' },
+    driveLogin: () => { xr.markReenter(); xr.exit(); setTimeout(() => GD.login(), 300); },
   },
 });
 xr.boot(); // ?vr=1 / "Back to VR": ask for the session now, while the launch's user activation is fresh (the room loads behind it)
@@ -1902,13 +1914,53 @@ function frame() {
   renderer.render(scene, camera);
 }
 
+// ============================================================ Google Drive library (no Mac helper)
+async function useDrive(justSignedIn) {
+  if (!GD.tokenValid() && !(await GD.loadCachedTree())) return false; // never connected on this device
+  try { await GD.startWorker(); } catch (e) { toast(e.message, true, 8000); return false; }
+  let t = await GD.loadCachedTree();
+  if (GD.tokenValid() && (justSignedIn || !t || Date.now() - t.at > 10 * 60 * 1000)) {
+    const w = $('#helper-warning'); w.hidden = false; w.innerHTML = '<b>Reading your Google Drive…</b>';
+    try { t = await GD.refresh((n) => { w.innerHTML = `<b>Reading your Google Drive…</b> ${n} files`; }); }
+    catch (e) { toast('Google Drive: ' + e.message + (t ? ' (using the last copy of your library)' : ''), true, 9000); }
+    w.hidden = true;
+  } else if (!GD.tokenValid()) toast('Google Drive login expired: games you\'ve played before still work. Connect again in Settings for TV and new games.', true, 9000);
+  if (!t) return false;
+  helper.drive = true; helper.ok = true; helper.status = GD.get('/api/status');
+  return true;
+}
+function driveHTML() {
+  const c = GD.config(), n = GD.counts(), live = GD.tokenValid();
+  const linkRow = live && !navigator.userAgent.includes('wv') ? `<p>On the Quest: after connecting here in the Quest Browser, open the app with this login: <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.vr, true))}">Open RetroDen VR</a> <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.window))}">Open RetroDen window</a></p>` : '';
+  return `<p>${helper.drive ? 'In use: no Mac helper found, so your library comes from Google Drive.' : helper.ok ? 'Not in use while the Mac helper is connected.' : ''}
+    ${live ? `Signed in (${GD.minutesLeft()} min left).` : 'Not signed in.'} ${n ? `${n.files} files in “${esc(n.name)}”, read ${new Date(n.at).toLocaleString()}.` : ''}</p>
+    <p class="meta">Make a folder called <b>RetroDen</b> in your Google Drive with ROMs, Channels, Shows, Custom and Packages inside, like the Mac library. It stays private: only your Google login can read it. A login lasts an hour; games you've played are kept on this device, TV and new games need a fresh login.</p>
+    <label>Drive folder (optional: a link to the folder if it isn't called RetroDen)<input id="s-gd-folder" value="${esc(c.folder || '')}" placeholder="https://drive.google.com/drive/folders/…"></label>
+    <div class="row"><button class="pri" id="s-gd-connect">${live ? 'Read my Drive again' : 'Connect Google Drive'}</button> ${n || live ? '<button id="s-gd-forget">Forget Google Drive</button>' : ''}</div>${linkRow}`;
+}
+function bindDrive() {
+  const f = $('#s-gd-folder'); if (!f) return;
+  f.onchange = () => { try { GD.setFolder(f.value); } catch (e) { toast(e.message, true); } };
+  $('#s-gd-connect').onclick = async () => {
+    try { GD.setFolder(f.value); } catch (e) { return toast(e.message, true); }
+    if (!GD.tokenValid()) return GD.login();
+    toast('Reading your Google Drive…');
+    try { await GD.startWorker(); await GD.refresh(); location.reload(); } catch (e) { toast('Google Drive: ' + e.message, true, 8000); }
+  };
+  if ($('#s-gd-forget')) $('#s-gd-forget').onclick = () => { GD.forget(); location.reload(); };
+}
+
 // ============================================================ boot
 (async function boot() {
   try { await SP.handleRedirect(); } catch (e) { toast('Spotify login failed: ' + e.message, true); }
+  const dr = GD.handleRedirect(), dh = GD.takeHandoff();
+  if (dr && dr !== 'done') toast(dr, true, 8000);
+  if (dh === 'expired') toast('That Google Drive link has expired. Connect again in the Quest Browser.', true, 8000);
   try {
     helper.status = await helper.get('/api/status');
     helper.ok = helper.status.app === 'retroden-helper';
   } catch { helper.ok = false; }
+  if (!helper.ok && !helper.viaWifi) await useDrive(dr === 'done' || dh === true);
   if (helper.ok) {
     let ch, sh;
     [library, ch, customAssets, sh] = await Promise.all([
@@ -1918,7 +1970,7 @@ function frame() {
       helper.get('/api/shows').catch(() => ({ shows: [] })),
     ]);
     driveChannelData = ch.channels || []; driveShowData = sh.shows || [];
-    if (!(helper.status.features || []).includes('proxy')) toast('Your helper is updating to support Internet Archive TV. It refreshes itself within 30 minutes.', false, 8000);
+    if (helper.mac && !(helper.status.features || []).includes('proxy')) toast('Your helper is updating to support Internet Archive TV. It refreshes itself within 30 minutes.', false, 8000);
   } else {
     const w = $('#helper-warning'); w.hidden = false;
     w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
@@ -1942,7 +1994,7 @@ function frame() {
     }
     if (missing && ++durPolls < 20) setTimeout(pollDurations, 90000);
   };
-  if (helper.ok) setTimeout(pollDurations, 90000);
+  if (helper.mac) setTimeout(pollDurations, 90000);
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR

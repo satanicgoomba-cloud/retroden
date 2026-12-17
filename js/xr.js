@@ -770,7 +770,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function libStatus() {
     if (!on || !menu || !libKnown) return;
     if (!api.helperOk()) {
-      const msg = 'Library offline — on the Mac, turn on Settings → Quest over Wi-Fi and open the address it shows';
+      const msg = 'Library offline — connect Google Drive in Settings (or turn on Quest over Wi-Fi on the Mac)';
       menu.setStatus(msg); menu.toast(msg, true);
     } else menu.setStatus('');
   }
