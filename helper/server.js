@@ -3,13 +3,15 @@
 // posters) to the RetroDen web app and launches native RetroArch. No dependencies.
 'use strict';
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -24,6 +26,7 @@ const MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
   json: 'application/json', txt: 'text/plain',
 };
+const SITE_MIME = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', json: 'application/json', webmanifest: 'application/manifest+json', png: 'image/png', jpg: 'image/jpeg', svg: 'image/svg+xml', ico: 'image/x-icon', wasm: 'application/wasm', glb: 'model/gltf-binary' };
 
 fs.mkdirSync(STATE_DIR, { recursive: true });
 
@@ -65,6 +68,8 @@ function defaultConfig() {
     retroarchApp: '/Applications/RetroArch.app',
     coresDir: path.join(HOME, 'Library', 'Application Support', 'RetroArch', 'cores'),
     autoUpdate: true,
+    wifi: false, // Quest over Wi-Fi: off unless switched on in Settings
+    wifiPort: 7778,
   };
 }
 
@@ -439,12 +444,25 @@ const CONFIG_CHECK = {
   gamesDir: isDir, tvDir: isDir, showsDir: isDir, customDir: isDir, coresDir: isDir,
   retroarchApp: (p) => typeof p === 'string' && path.isAbsolute(p) && /\.app\/?$/i.test(p), dolphinApp: (p) => typeof p === 'string' && path.isAbsolute(p) && /\.app\/?$/i.test(p),
   autoUpdate: (v) => typeof v === 'boolean',
+  wifi: (v) => typeof v === 'boolean',
 };
 
-const server = http.createServer(async (req, res) => {
-  if (!hostOk(req.headers.host)) return send(res, 403, { error: 'bad host' });
+const server = http.createServer((req, res) => handle(req, res, false));
+async function handle(req, res, wifi) {
   const origin = req.headers.origin;
-  if (origin) {
+  if (wifi) {
+    if (!wifiHostOk(req.headers.host)) return send(res, 403, { error: 'bad host' });
+    if (origin && origin !== 'https://' + req.headers.host) return send(res, 403, { error: 'origin not allowed' }); // the Quest page is same-origin
+    const u0 = new URL(req.url, 'https://x');
+    if (u0.pathname === '/pair') return await pair(req, res);
+    if (!paired(req)) {
+      if (req.method === 'GET' && (u0.pathname === '/' || u0.pathname === '/index.html')) return send(res, 200, PAIR_PAGE, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return send(res, 401, { error: 'not paired' });
+    }
+    if (!/^\/(api|proxy|file)(\/|$)/.test(u0.pathname)) return await serveSite(req, res, u0);
+    if (['/api/config', '/api/launch', '/api/stop-native'].includes(u0.pathname) && req.method !== 'GET') return send(res, 403, { error: 'change this on the Mac' });
+  } else if (!hostOk(req.headers.host)) return send(res, 403, { error: 'bad host' });
+  else if (origin) {
     if (!originOk(origin)) return send(res, 403, { error: 'origin not allowed' });
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -453,22 +471,23 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, X-Transcoded');
-  } else if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 403, { error: 'origin required' }); // <video>/<img>/curl reads only
+  } else if (!wifi && req.method !== 'GET' && req.method !== 'HEAD') return send(res, 403, { error: 'origin required' }); // <video>/<img>/curl reads only
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const u = new URL(req.url, 'http://localhost');
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config, driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages'] });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi'], wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
-        if (req.method !== 'POST') return send(res, 200, config);
+        if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
         for (const k of Object.keys(body)) if (body[k] === '' || body[k] === null) delete body[k]; // a blank field means "leave it"
         const bad = Object.keys(CONFIG_CHECK).filter((k) => k in body && !CONFIG_CHECK[k](body[k]));
         if (bad.length) return send(res, 400, { error: 'invalid ' + bad.join(', ') });
         for (const k of Object.keys(CONFIG_CHECK)) if (k in body) config[k] = body[k];
         saveConfig(); ensureLibraryFolders();
-        return send(res, 200, config);
+        if ('wifi' in body) applyWifi();
+        return send(res, 200, pubConfig());
       }
       case '/api/library': return send(res, 200, await library());
       case '/api/channels': return send(res, 200, await channels());
@@ -494,10 +513,102 @@ const server = http.createServer(async (req, res) => {
     console.error(err);
     if (!res.headersSent) send(res, 500, { error: String(err.message || err) });
   }
-});
+}
+
+// ---------- Quest over Wi-Fi ----------
+// An HTTPS server on the local network that serves the RetroDen site itself plus the same API,
+// so a headset on the same Wi-Fi gets the library without a cable. Off by default. A device must
+// pair once with the 6-digit code shown in Settings on the Mac; after that it holds a cookie.
+// Folders, native launches and this switch can only be changed from the Mac.
+const pubConfig = () => { const { wifiToken, wifiCode, ...c } = config; return c; }; // secrets stay in config.json
+let wifiServer = null, wifiError = null, pairFails = 0, lastPairTry = 0;
+const WIFI_DIR = path.join(STATE_DIR, 'wifi');
+const lanIPs = () => Object.values(os.networkInterfaces()).flat().filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a.address);
+const localName = () => { try { return execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8' }).trim() + '.local'; } catch { return null; } };
+const wifiHostOk = (h) => new RegExp(`^(\\d{1,3}(\\.\\d{1,3}){3}|[a-z0-9-]+\\.local):${config.wifiPort}$`, 'i').test(h || '');
+function wifiSecrets() {
+  let changed = false;
+  if (!/^\d{6}$/.test(config.wifiCode || '')) { config.wifiCode = String(crypto.randomInt(0, 1e6)).padStart(6, '0'); changed = true; }
+  if (!/^[0-9a-f]{64}$/.test(config.wifiToken || '')) { config.wifiToken = crypto.randomBytes(32).toString('hex'); changed = true; }
+  if (changed) saveConfig();
+}
+function paired(req) {
+  const m = /(?:^|;\s*)rd_pair=([0-9a-f]{64})/.exec(req.headers.cookie || '');
+  return !!m && crypto.timingSafeEqual(Buffer.from(m[1]), Buffer.from(config.wifiToken));
+}
+async function pair(req, res) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+  const now = Date.now();
+  if (pairFails >= 10) return send(res, 429, { error: 'Too many wrong codes. On the Mac, switch Quest over Wi-Fi off and on again for a new code.' });
+  if (now - lastPairTry < 1000) return send(res, 429, { error: 'Wait a second and try again.' });
+  lastPairTry = now;
+  const b = await readBody(req).catch(() => ({}));
+  const code = String(b.code || '').replace(/\D/g, '');
+  if (code.length !== 6 || !crypto.timingSafeEqual(Buffer.from(code), Buffer.from(config.wifiCode))) { pairFails++; return send(res, 403, { error: 'Wrong code' }); }
+  pairFails = 0;
+  return send(res, 200, { ok: true }, { 'Set-Cookie': `rd_pair=${config.wifiToken}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict` });
+}
+function openssl() {
+  for (const b of ['/opt/homebrew/bin/openssl', '/usr/local/bin/openssl', '/usr/bin/openssl']) if (fs.existsSync(b)) return b;
+  return 'openssl';
+}
+function wifiCert() { // self-signed, remade when the Mac's addresses change
+  fs.mkdirSync(WIFI_DIR, { recursive: true });
+  const key = path.join(WIFI_DIR, 'key.pem'), cert = path.join(WIFI_DIR, 'cert.pem'), meta = path.join(WIFI_DIR, 'cert.json');
+  const names = [...lanIPs().map((ip) => 'IP:' + ip), ...(localName() ? ['DNS:' + localName()] : [])].sort();
+  let old = null; try { old = JSON.parse(fs.readFileSync(meta, 'utf8')); } catch {}
+  if (!old || old.names.join() !== names.join() || !fs.existsSync(key) || !fs.existsSync(cert)) {
+    execFileSync(openssl(), ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '800', '-keyout', key, '-out', cert,
+      '-subj', '/CN=RetroDen on this Mac', '-addext', 'subjectAltName=' + (names.join(',') || 'DNS:localhost')], { stdio: 'ignore' });
+    fs.chmodSync(key, 0o600);
+    fs.writeFileSync(meta, JSON.stringify({ names }));
+  }
+  return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+function wifiStatus() {
+  const urls = [...lanIPs(), ...(localName() ? [localName()] : [])].map((h) => `https://${h}:${config.wifiPort}`);
+  return { on: !!wifiServer, enabled: !!config.wifi, code: config.wifi ? config.wifiCode : null, urls: wifiServer ? urls : [], error: wifiError, locked: pairFails >= 10 };
+}
+function applyWifi() {
+  if (!config.wifi) {
+    if (wifiServer) { wifiServer.close(); wifiServer.closeAllConnections?.(); wifiServer = null; console.log('[retroden] Quest over Wi-Fi off'); }
+    if (config.wifiCode) { delete config.wifiCode; saveConfig(); } // a new code next time it's switched on
+    wifiError = null; pairFails = 0; return;
+  }
+  if (wifiServer) return;
+  try {
+    wifiSecrets();
+    const s = https.createServer(wifiCert(), (req, res) => handle(req, res, true));
+    s.on('error', (e) => { wifiError = String(e.message || e); console.error('[retroden] wifi:', wifiError); if (wifiServer === s) wifiServer = null; });
+    s.listen(config.wifiPort, '0.0.0.0', () => { wifiError = null; console.log(`[retroden] Quest over Wi-Fi: ${wifiStatus().urls.join('  ')}  code ${config.wifiCode}`); });
+    wifiServer = s;
+  } catch (e) { wifiError = 'Could not start: ' + (e.message || e); console.error('[retroden] wifi:', wifiError); }
+}
+async function serveSite(req, res, u) { // the web app's own files, from this helper's copy of the repo
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' });
+  let rel; try { rel = decodeURIComponent(u.pathname).replace(/^\/+/, '') || 'index.html'; } catch { return send(res, 404, { error: 'not found' }); }
+  if (rel.split('/').some((p) => p.startsWith('.') || p === 'helper' || p === 'node_modules')) return send(res, 404, { error: 'not found' });
+  let file; try { file = safeJoin(REPO_DIR, rel); } catch { return send(res, 404, { error: 'not found' }); }
+  let st; try { st = await fsp.stat(file); } catch { return send(res, 404, { error: 'not found' }); }
+  if (!st.isFile()) return send(res, 404, { error: 'not found' });
+  const ext = path.extname(file).slice(1).toLowerCase();
+  let body = await fsp.readFile(file);
+  if (rel === 'index.html') body = Buffer.from(body.toString('utf8').replace('<script', '<script>window.RETRODEN_HELPER = location.origin;</script>\n<script'));
+  res.writeHead(200, { 'Content-Type': SITE_MIME[ext] || MIME[ext] || 'application/octet-stream', 'Content-Length': body.length, 'Cache-Control': 'no-cache' });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+const PAIR_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RetroDen: pair this headset</title>
+<style>body{background:#050407;color:#eee;font:18px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:460px;padding:24px;text-align:center}
+input{font-size:40px;letter-spacing:10px;width:240px;text-align:center;padding:10px;border-radius:10px;border:2px solid #555;background:#111;color:#fff}
+button{font-size:22px;margin-top:18px;padding:12px 30px;border-radius:10px;border:0;background:#e5484d;color:#fff}p{color:#aaa}#e{color:#ff8080;min-height:1.4em}</style></head>
+<body><main><h1>RetroDen</h1><p>Enter the 6-digit code shown on the Mac in RetroDen → Settings → Quest over Wi-Fi.</p>
+<form id="f"><input id="c" inputmode="numeric" autocomplete="off" maxlength="6" autofocus><br><button>Pair</button></form><p id="e"></p></main>
+<script>f.onsubmit=async(ev)=>{ev.preventDefault();e.textContent='';const r=await fetch('/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:c.value})});
+if(r.ok)location.reload();else e.textContent=(await r.json().catch(()=>({}))).error||'Could not pair';};</script></body></html>`;
 
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`[retroden] helper ${VERSION} on http://127.0.0.1:${config.port}`);
   console.log(`[retroden] games: ${config.gamesDir}`);
   console.log(`[retroden] tv:    ${config.tvDir}`);
+  applyWifi();
 });

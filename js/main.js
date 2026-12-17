@@ -13,7 +13,9 @@ const VERSION = '1.2.0';
 
 // ============================================================ helper (local Drive bridge)
 const helper = {
-  base: localStorage.getItem('retroden.helper') || 'http://127.0.0.1:7777',
+  // Opened from the helper itself (Quest over Wi-Fi): it is the page's own origin
+  base: window.RETRODEN_HELPER || localStorage.getItem('retroden.helper') || 'http://127.0.0.1:7777',
+  viaWifi: !!window.RETRODEN_HELPER,
   ok: false, status: null,
   async get(p) { const r = await fetch(this.base + p); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json(); },
   async post(p, b) { const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json(); },
@@ -1649,18 +1651,45 @@ $('#sp-clear').onclick = () => { queue.length = 0; renderRecords(); };
 SP.onSpotify(() => { updateChips(); if (!$('#menu').hidden && activeTab() === 'records') renderRecords(); });
 
 // --- settings
+// Quest over Wi-Fi: the helper serves RetroDen on the home network so a headset can play your library without a cable
+function wifiHTML() {
+  if (!helper.ok) return '<p>Start the helper first.</p>';
+  const w = helper.status.wifi;
+  if (!w) return '<p>Your helper is updating to support this. It refreshes itself within 30 minutes.</p>';
+  const box = !w.enabled ? '' : w.error ? `<p><b>Couldn't start:</b> ${esc(w.error)}</p>` : !w.on ? '<p>Starting…</p>' : `
+    <ol class="wifi-steps"><li>Put the Quest on the same Wi-Fi as this Mac.</li>
+    <li>In the Quest Browser, open <b>${w.urls.map(esc).join('</b> or <b>')}</b></li>
+    <li>It warns the connection isn't private (the Mac made its own certificate). Choose Advanced → Proceed.</li>
+    <li>Enter the code <b class="wifi-code">${esc(w.code || '')}</b>, then bookmark the page.</li></ol>
+    ${w.locked ? '<p><b>Too many wrong codes.</b> Switch this off and on for a new code.</p>' : ''}
+    <p class="meta">If the Mac asks whether node may accept incoming connections, choose Allow.</p>`;
+  return `<label><span><input type="checkbox" id="s-wifi" ${w.enabled ? 'checked' : ''}> Let a headset on this Wi-Fi play my library (it needs the code below to connect; anyone without it is refused)</span></label>${box}`;
+}
+function bindWifi() {
+  const cb = $('#s-wifi'); if (!cb) return;
+  cb.onchange = async () => {
+    cb.disabled = true;
+    const r = await helper.post('/api/config', { wifi: cb.checked }).catch(() => null);
+    if (!r || r.error) toast('Could not change Quest over Wi-Fi' + (r?.error ? ': ' + r.error : ''), true);
+    await new Promise((ok) => setTimeout(ok, 700));
+    helper.status = await helper.get('/api/status').catch(() => helper.status);
+    renderSettings();
+  };
+}
 function renderSettings() {
   const c = helper.status?.config || {};
   const redirect = location.origin + location.pathname;
   $('#settings').innerHTML = `<div class="set">
     <h3>Local helper</h3>
     <p>${helper.ok ? `Connected · v${esc(helper.status.version)} · Drive ${helper.status.driveDetected ? 'detected' : '<b>not detected</b> (install Google Drive for desktop)'} · RetroArch ${helper.status.retroarch ? 'found' : 'missing'}` : '<b>Not running.</b> Install it once with this command in Terminal:'}</p>
-    ${helper.ok ? '' : `<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>`}
+    ${helper.ok || helper.viaWifi ? '' : `<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>`}
+    ${helper.viaWifi ? `<p>You're connected to the Mac over Wi-Fi. Change folders and settings on the Mac.</p>` : `
     <label>Helper address<input id="s-helper" value="${esc(helper.base)}"></label>
     <label>Games folder (one subfolder per system, same as EmuVR)<input id="s-games" value="${esc(c.gamesDir || '')}"></label>
     <label>TV folder (each subfolder is a channel)<input id="s-tv" value="${esc(c.tvDir || '')}"></label>
     <label>Custom folder (Labels/&lt;System&gt;/&lt;rom&gt;.png, Posters/, Misc/wallpaper.png, floor.png)<input id="s-custom" value="${esc(c.customDir || '')}"></label>
     <button class="pri" id="s-save">Save folders &amp; reload</button>
+    <h3>Quest over Wi-Fi</h3>${wifiHTML()}`}
     <h3>Room</h3>
     <label>Room style<select id="s-room">${[['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([v, t]) => `<option value="${esc(v)}" ${v === (activeRoomStyle()?.id || '') ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
     <p class="meta">Room styles come from model packages (a "rooms" section in package.json).</p>
@@ -1689,7 +1718,8 @@ function renderSettings() {
   $('#s-spid').onchange = (e) => SP.setClientId(e.target.value);
   $('#s-sens').oninput = (e) => { settings.sens = +e.target.value; controls.pointerSpeed = settings.sens; saveSettings(); };
   $('#s-fov').oninput = (e) => { settings.fov = +e.target.value; camera.fov = settings.fov; camera.updateProjectionMatrix(); saveSettings(); };
-  $('#s-save').onclick = async () => {
+  bindWifi();
+  if ($('#s-save')) $('#s-save').onclick = async () => {
     const base = $('#s-helper').value.trim().replace(/\/$/, '');
     localStorage.setItem('retroden.helper', base); helper.base = base;
     const r = await helper.post('/api/config', { gamesDir: $('#s-games').value.trim(), tvDir: $('#s-tv').value.trim(), customDir: $('#s-custom').value.trim() }).catch(() => null);
