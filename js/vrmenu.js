@@ -318,7 +318,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     p.button('cancel', p.W / 2 - 110, 384, 220, 60, 'Back', () => { tab = 'games'; redraw(); }, { size: 28 });
     const drive = safe(() => data.drive?.(), null); // { label } when the library comes (or could come) from Google Drive
     if (drive) p.button('drive', p.W / 2 - 220, 470, 440, 64, drive.label, () => { close(); safe(() => data.driveLogin()); }, { size: 28 });
-    drawFooter(g, p, drive ? 'Google sign-in happens outside VR; you come straight back in afterwards.' : '');
+    drawFooter(g, p, drive?.note || '');
   }
 
   menu.draw = (g, p) => {

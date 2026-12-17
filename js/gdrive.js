@@ -79,6 +79,18 @@ export function handoffLink(pkg, vr) {
   const u = new URL(appBase());
   return `intent://${u.host}${u.pathname}${vr ? '?vr=1' : ''}${frag}#Intent;scheme=https;package=${pkg};end`;
 }
+/** Running inside the Quest app (it starts with ?app=i or ?app=w)? Google's sign-in page can't open there. */
+if (/[?&]app=[iw]\b/.test(location.search) || document.referrer.startsWith('android-app://')) sessionStorage.setItem('retroden.inApp', '1');
+export const inApp = () => !!sessionStorage.getItem('retroden.inApp');
+/** The same login as a code to paste, for when the app link does nothing. Treat it like a password. */
+export function loginCode() { const c = read(); return 'RD1~' + [c.token, c.exp, c.folder || ''].join('~'); }
+export function useLoginCode(code) {
+  const [tag, token, exp, folder] = String(code || '').trim().split('~');
+  if (tag !== 'RD1' || !token) throw new Error('That isn\'t a RetroDen login code');
+  if (!(+exp > Date.now() + 60000)) throw new Error('That login code has expired. Connect again in the Quest Browser.');
+  patch({ token, exp: +exp, ...(folder ? { folder } : {}) });
+  if (swReady) shareToken().catch(() => {});
+}
 /** In the app: take Drive access handed over from the Quest Browser. */
 export function takeHandoff() {
   const m = /[#&]rddrive=([^&]+)/.exec(location.hash);
@@ -87,6 +99,7 @@ export function takeHandoff() {
   const [token, exp, folder] = decodeURIComponent(m[1]).split('~');
   if (!token || !(+exp > Date.now())) return 'expired';
   patch({ token, exp: +exp, ...(folder ? { folder } : {}) });
+  if (swReady) shareToken().catch(() => {});
   return true;
 }
 

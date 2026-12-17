@@ -1873,8 +1873,13 @@ const xr = setupXR({
     comfort: () => settings,
     setComfort: (k, v) => xr.setComfort(k, v),
     exitVR: () => xr.exit(),
-    drive: () => helper.mac ? null : { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · renew` : 'Connect Google Drive' },
-    driveLogin: () => { xr.markReenter(); xr.exit(); setTimeout(() => GD.login(), 300); },
+    drive: () => helper.mac ? null : GD.inApp()
+      ? { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · how to renew` : 'How to connect Google Drive', note: 'Sign in from the Quest Browser, then open the app from there.' }
+      : { label: GD.tokenValid() ? `Google Drive: ${GD.minutesLeft()} min left · renew` : 'Connect Google Drive', note: 'Google sign-in happens outside VR; you come straight back in afterwards.' },
+    driveLogin: () => {
+      if (GD.inApp()) return toast('Sign in from the Quest Browser: open ' + GD.redirectUri() + ' → Settings → Connect Google Drive, then tap Open RetroDen VR.', false, 12000);
+      xr.markReenter(); xr.exit(); setTimeout(() => GD.login(), 300);
+    },
   },
 });
 xr.boot(); // ?vr=1 / "Back to VR": ask for the session now, while the launch's user activation is fresh (the room loads behind it)
@@ -1931,16 +1936,22 @@ async function useDrive(justSignedIn) {
 }
 function driveHTML() {
   const c = GD.config(), n = GD.counts(), live = GD.tokenValid();
-  const linkRow = live && !navigator.userAgent.includes('wv') ? `<p>On the Quest: after connecting here in the Quest Browser, open the app with this login: <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.vr, true))}">Open RetroDen VR</a> <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.window))}">Open RetroDen window</a></p>` : '';
+  const app = GD.inApp();
+  const linkRow = live && !app ? `<p>Quest app: open it with this login <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.vr, true))}">Open RetroDen VR</a> <a class="btn" href="${esc(GD.handoffLink(GD.APP_PKGS.window))}">Open RetroDen Setup</a> <button id="s-gd-copy">Copy login code</button></p>` : '';
+  const appRow = app ? `<p><b>Signing in:</b> Google's page can't open inside the app. In the <b>Quest Browser</b>, open <b>${esc(GD.redirectUri())}</b> → Settings → Connect Google Drive, then tap <b>Open RetroDen VR</b>. If that does nothing, tap Copy login code there and paste it here:</p>
+    <div class="row"><input id="s-gd-code" placeholder="RD1~…" autocomplete="off"><button id="s-gd-paste">Use code</button></div>` : '';
   return `<p>${helper.drive ? 'In use: no Mac helper found, so your library comes from Google Drive.' : helper.ok ? 'Not in use while the Mac helper is connected.' : ''}
     ${live ? `Signed in (${GD.minutesLeft()} min left).` : 'Not signed in.'} ${n ? `${n.files} files in “${esc(n.name)}”, read ${new Date(n.at).toLocaleString()}.` : ''}</p>
     <p class="meta">Make a folder called <b>RetroDen</b> in your Google Drive with ROMs, Channels, Shows, Custom and Packages inside, like the Mac library. It stays private: only your Google login can read it. A login lasts an hour; games you've played are kept on this device, TV and new games need a fresh login.</p>
     <label>Drive folder (optional: a link to the folder if it isn't called RetroDen)<input id="s-gd-folder" value="${esc(c.folder || '')}" placeholder="https://drive.google.com/drive/folders/…"></label>
-    <div class="row"><button class="pri" id="s-gd-connect">${live ? 'Read my Drive again' : 'Connect Google Drive'}</button> ${n || live ? '<button id="s-gd-forget">Forget Google Drive</button>' : ''}</div>${linkRow}`;
+    <div class="row">${app && !live ? '' : `<button class="pri" id="s-gd-connect">${live ? 'Read my Drive again' : 'Connect Google Drive'}</button>`} ${n || live ? '<button id="s-gd-forget">Forget Google Drive</button>' : ''}</div>${linkRow}${appRow}`;
 }
 function bindDrive() {
   const f = $('#s-gd-folder'); if (!f) return;
   f.onchange = () => { try { GD.setFolder(f.value); } catch (e) { toast(e.message, true); } };
+  if ($('#s-gd-copy')) $('#s-gd-copy').onclick = async () => { try { await navigator.clipboard.writeText(GD.loginCode()); toast('Login code copied. Paste it in the RetroDen app (Settings → Google Drive). It works for under an hour; keep it private.'); } catch { prompt('Copy this login code:', GD.loginCode()); } };
+  if ($('#s-gd-paste')) $('#s-gd-paste').onclick = () => { try { GD.useLoginCode($('#s-gd-code').value); location.reload(); } catch (e) { toast(e.message, true, 8000); } };
+  if (!$('#s-gd-connect')) { if ($('#s-gd-forget')) $('#s-gd-forget').onclick = () => { GD.forget(); location.reload(); }; return; }
   $('#s-gd-connect').onclick = async () => {
     try { GD.setFolder(f.value); } catch (e) { return toast(e.message, true); }
     if (!GD.tokenValid()) return GD.login();
@@ -1973,7 +1984,8 @@ function bindDrive() {
     if (helper.mac && !(helper.status.features || []).includes('proxy')) toast('Your helper is updating to support Internet Archive TV. It refreshes itself within 30 minutes.', false, 8000);
   } else {
     const w = $('#helper-warning'); w.hidden = false;
-    w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
+    if (GD.inApp() || /OculusBrowser|Quest|Android/i.test(navigator.userAgent)) w.innerHTML = `<b>No library yet.</b> Your games come from the RetroDen folder in your Google Drive: open the menu (Tab) → Settings → Google Drive.${GD.inApp() ? ' Sign in from the Quest Browser and open the app from there.' : ''}`;
+    else w.innerHTML = `<b>Local helper not running.</b> It connects your Google Drive (ROMs, TV shows, labels) and native RetroArch. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
   }
   buildChannels(driveChannelData, driveShowData);
   try { await loadPackages(); } catch (e) { toast('Packages failed to load: ' + e.message, true, 8000); }
