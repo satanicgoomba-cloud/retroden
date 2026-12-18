@@ -8,6 +8,7 @@ import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 import { setupXR } from './xr.js';
 import * as GD from './gdrive.js';
+import { createShelf, spineMesh } from './shelf.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
 const $ = (s) => document.querySelector(s);
@@ -48,7 +49,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
-renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.enabled = true; renderer.shadowMap.autoUpdate = false; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 $('#app').appendChild(renderer.domElement);
@@ -68,11 +69,28 @@ const shelfLight2 = new THREE.PointLight(0xfff0d8, 3, 5, 1.3); shelfLight2.posit
 const ceilLight = new THREE.PointLight(0xffe2b8, 7, 9, 1.4); ceilLight.position.set(0.5, 2.6, 0); scene.add(ceilLight);
 const fixture = M.cyl(0.25, 0.3, 0.06, M.mat(0xfff4e0, { emissive: 0xffe8c0, emissiveIntensity: 1.2 }), 0.5, 2.77, 0, scene, 32);
 
+// Headset graphics: a standalone headset draws everything twice, 72+ times a second, on a phone chip. In VR (and
+// always on a Quest) the lamp's live shadow, the TVs' own glow lights and the layered glass are left out.
+let lite = /OculusBrowser|Quest/i.test(navigator.userAgent);
+const liteGlass = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.025, depthWrite: false });
+function applyLite(on = lite) {
+  lite = on;
+  shelfLight2.visible = !on;
+  scene.traverse((o) => {
+    if (o.isPointLight && (o.castShadow || o.userData.shadow)) { o.userData.shadow = true; o.castShadow = !on; }
+    if (o.isPointLight && o.userData.tvGlow) o.visible = !on;
+    if (o.isMesh && o.name === 'glass') { o.userData.full = o.userData.full || o.material; o.material = on ? liteGlass : o.userData.full; }
+  });
+  shadowUntil = performance.now() + 1200;
+}
+
 // ============================================================ world registries
 const items = [];          // interactive things
 const surfaces = [];       // static meshes you can place onto
 let rayTargets = [];
-const rebuildTargets = () => { rayTargets = [...surfaces, ...items.filter((i) => i.group.parent && !i.held).map((i) => i.group)]; };
+const shelf = createShelf(scene); // the shelved library, drawn in batches (js/shelf.js)
+let shadowUntil = 0; // shadows are only redrawn for a moment after something in the room changed
+const rebuildTargets = () => { rayTargets = [...surfaces, ...items.filter((i) => i.group.parent && !i.held && !shelf.isParked(i)).map((i) => i.group)]; shadowUntil = performance.now() + 1200; };
 let dirty = false; const markDirty = () => { dirty = true; };
 
 function addStatic(obj, placeable = true) { scene.add(obj); if (placeable) surfaces.push(obj); return obj; }
@@ -141,10 +159,11 @@ async function buildRoom() {
   }
   // posters
   const posterTexs = [];
-  for (const p of customAssets.posters.slice(0, 7)) { const t = await loadTex(helper.file('custom', p)); if (t) posterTexs.push(t); }
+  for (const p of hide.has('posters') ? [] : customAssets.posters.slice(0, 7)) { const t = await loadTex(helper.file('custom', p)); if (t) posterTexs.push(t); }
   const spots = [[-1.6, 1.85, -3.49, 0], [1.6, 1.9, -3.49, 0], [-3.99, 1.7, -2.2, Math.PI / 2], [-3.99, 1.75, 1.4, Math.PI / 2], [0.6, 1.7, 3.49, Math.PI], [2.9, 1.75, 3.49, Math.PI], [0, 2.05, -3.49, 0]];
-  if (!hide.has('posters')) spots.forEach(([x, y, z, r], i) => {
-    const t = posterTexs[i] || M.posterTex(i);
+  // only your own posters (Custom/Posters); no built-in ones
+  posterTexs.forEach((t, i) => {
+    const [x, y, z, r] = spots[i];
     const ar = t.image ? t.image.width / t.image.height : 400 / 560;
     const h = 0.7, w = h * ar;
     scene.add(at(M.makePoster(t, w, h), x, y, z, r));
@@ -226,7 +245,7 @@ function createTV(model, key) {
   applyTVFilter(tv);
   tv.light = new THREE.PointLight(0x9fb8ff, 0, 3.2, 1.8);
   tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
-  m.group.add(tv.light);
+  m.group.add(tv.light); tv.light.userData.tvGlow = true; tv.light.visible = !lite;
   tv.jacks = HW.addJacks(tv, model); tv.inputs = tv.jacks.map(() => null);
   tvs.push(tv);
   return registerItem(tv);
@@ -254,6 +273,7 @@ function setTVSource(tv, src, opts = {}) {
   if (tv.source === src && !opts.force) return;
   if (tv.capture && src !== SOURCE_CAPTURE) { tv.capture.stop(); tv.capture = null; }
   saveShowProgress(tv);
+  if (src !== SOURCE_OFF && src !== SOURCE_WEB && src !== SOURCE_CAPTURE) tv.resume = src; // what it comes back on with
   tv.source = src; tv.staticUntil = performance.now() + 350; tv.waiting = false;
   if (src.startsWith('ch:')) { tuneLive(tv); const c = channels[+src.slice(3)]; showOSD(tv, 'CH ' + chNum(+src.slice(3)), c?.name); }
   else if (src.startsWith('show:')) playShow(tv, +src.slice(5), opts.episode);
@@ -651,6 +671,8 @@ async function hangUp(modem) {
 }
 function updateModems(now, camPos) {
   for (const md of modems) {
+    const ride = tvs.find((tv) => md.group.parent === tv.group);
+    if (ride) { if (ride.held) continue; scene.attach(md.group); md.group.rotation.set(0, md.group.rotation.y, 0); rebuildTargets(); markDirty(); } // its TV was put down
     // a modem that's moved off its TV hangs up
     if (md.state !== 'idle' && !md.held && tvUnder(md) !== md.tv) hangUp(md);
     const blink = (hz) => Math.sin(now / 1000 * hz * 6.283) > 0;
@@ -946,8 +968,8 @@ function createCart(game, system) {
 function returnHome(cart) {
   if (cart.inConsole) return;
   cart.held = false;
-  scene.add(cart.group);
-  if (cart.home) { cart.group.position.copy(cart.home.pos); cart.group.rotation.set(0, cart.home.rotY, 0); }
+  if (!cart.home) scene.add(cart.group);
+  if (cart.home) { cart.group.position.copy(cart.home.pos); cart.group.rotation.set(0, cart.home.rotY, 0); if (!shelf.park(cart)) scene.add(cart.group); }
   else { const p = camera.position.clone(); p.y = 0; cart.group.position.copy(p); }
   rebuildTargets(); markDirty();
 }
@@ -978,7 +1000,7 @@ function shelveLibrary() {
     const local = new THREE.Vector3(x + slotWidth / 2, slot.y, 0.16 - 0.012 - cart.dims[0] / 2);
     const world = bc().group.localToWorld(local.clone());
     const rotY = bc().group.rotation.y - Math.PI / 2; // spine faces out
-    cart.home = { pos: world, rotY };
+    cart.home = { pos: world, rotY, bay: bi };
     cart.group.position.copy(world); cart.group.rotation.set(0, rotY, 0);
     x += slotWidth;
   }
@@ -989,15 +1011,13 @@ function shelveLibrary() {
 function addSpine(cart) {
   const [w, h, d] = cart.dims;
   const name = cart.game.name.replace(/\s*[\(\[].*?[\)\]]/g, '').trim();
-  const c = document.createElement('canvas'); c.width = 512; c.height = 48;
-  const g = c.getContext('2d');
   const sys = SYSTEMS[cart.system];
-  g.fillStyle = '#' + new THREE.Color(sys.cartColor ?? 0x222222).getHexString(); g.fillRect(0, 0, 512, 48);
-  g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(0, 0, 512, 48);
-  g.fillStyle = '#fff'; g.font = 'bold 30px Helvetica, Arial, sans-serif'; g.textBaseline = 'middle';
-  g.fillText(name.slice(0, 30), 10, 26);
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
-  const sp = new THREE.Mesh(new THREE.PlaneGeometry(h * 0.92, Math.max(0.006, d * 0.85)), new THREE.MeshBasicMaterial({ map: t, toneMapped: false, color: 0xbbbbbb }));
+  const sp = spineMesh(h * 0.92, Math.max(0.006, d * 0.85), (g, W, H) => {
+    g.fillStyle = '#' + new THREE.Color(sys.cartColor ?? 0x222222).getHexString(); g.fillRect(0, 0, W, H);
+    g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#fff'; g.font = 'bold 24px Helvetica, Arial, sans-serif'; g.textBaseline = 'middle';
+    g.fillText(name.slice(0, 30), 8, H / 2 + 1);
+  });
   sp.rotation.set(0, Math.PI / 2, Math.PI / 2);
   sp.position.set(w / 2 + 0.0008, h / 2, 0);
   sp.userData.item = cart;
@@ -1143,6 +1163,8 @@ async function updateTurntable(dt) {
 let held = null, heldRot = 0;
 function hold(item) {
   if (held && held !== item) { if (xr.on) xr.drop(held); else returnOrDrop(held); }
+  const riders = item.kind === 'tv' ? modems.filter((md) => tvUnder(md) === item) : [];
+  for (const md of riders) item.group.attach(md.group); // a modem on top goes along with its TV (attached before the TV tilts in your hands)
   held = item; item.held = true; heldRot = 0;
   if (!xr.attach(item)) poseHeld(item); // in VR the item goes into the hand that grabbed it
   if (item.kind === 'plug' && item.console.plug) unplug(item.console, true);
@@ -1181,17 +1203,19 @@ let target = null; // { item, hit, normal }
 
 function pick(origin, dir) { // screen centre, or a ray (a VR controller)
   if (origin) ray.set(origin, dir); else ray.setFromCamera(new THREE.Vector2(0, 0), camera);
-  const hits = ray.intersectObjects(rayTargets, true);
+  const hits = ray.intersectObjects(rayTargets, true), sh = shelf.raycast(ray.ray, ray.far);
   for (const h of hits) {
     if (!h.object.visible || h.object.name === 'glass') continue;
     let o = h.object, vis = true; while (o) { if (!o.visible) vis = false; o = o.parent; } if (!vis) continue;
     const item = itemOf(h.object);
     if (item && item.held) continue;
+    if (sh && sh.distance < h.distance) return shelfTarget(sh);
     const normal = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3(0, 1, 0);
     return { item, hit: h, normal, part: h.object.name };
   }
-  return null;
+  return sh ? shelfTarget(sh) : null;
 }
+const shelfTarget = (sh) => ({ item: sh.cart, hit: { object: sh.cart.labelMesh, point: sh.point, distance: sh.distance }, normal: new THREE.Vector3(-1, 0, 0), part: 'spine' });
 
 function actionsFor(t) {
   const A = {}; // click, e, g
@@ -1281,7 +1305,7 @@ function actionsFor(t) {
     const con = onConsole(it);
     if (isAV(it.source) && con) A.e = A.click = ['Sit and play ' + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
     else if (it.source !== SOURCE_OFF) A.e = A.click = ['Sit and watch', () => enterSit(it, 'watch')];
-    else A.e = A.click = ['Turn on', () => setTVSource(it, SOURCE_AV)];
+    else A.e = A.click = ['Turn on', () => setTVSource(it, it.resume || SOURCE_AV)];
     A.ch = true;
     A.g = ['Move TV', () => hold(it)];
   } else if (it.kind === 'turntable') {
@@ -1457,8 +1481,9 @@ function serialize() {
     const g = it.group;
     if (!it.inConsole && !it.onTurntable && g.parent === scene && !it.held) { o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4); }
     else if (it === held && !sit && !(it.kind === 'cart' && it.home)) { o.pos = [+camera.position.x.toFixed(4), +groundAt(camera.position).toFixed(4), +camera.position.z.toFixed(4)]; o.rotY = 0; } // in hand: drop it where you stand (shelved carts just go back to their shelf)
+    if (it.kind === 'modem' && !o.pos && g.parent?.userData.item?.kind === 'tv') { o.pos = g.getWorldPosition(new THREE.Vector3()).toArray().map((n) => +n.toFixed(4)); o.rotY = 0; } // on a TV that's being carried
     if (it.kind === 'cart' && it.offShelf && !it.home && !g.visible && !it.inConsole) continue; // didn't fit on the shelves and never taken out
-    if (it.kind === 'tv') { o.model = it.model; o.source = it.source; o.filter = it.filter; o.sourceName = it.source.startsWith('ch:') ? channels[+it.source.slice(3)]?.name : it.source.startsWith('show:') ? shows[+it.source.slice(5)]?.name : null; }
+    if (it.kind === 'tv') { const s = it.source === SOURCE_OFF ? it.resume || SOURCE_OFF : it.source; o.model = it.model; o.source = s; o.filter = it.filter; o.sourceName = s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null; }
     if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; }
     if (it.kind === 'plug' && it.console.plug) continue;
     if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = it.hasRecord; }
@@ -1584,6 +1609,9 @@ async function buildWorld() {
   // a dial-up modem on top of each built-in TV (except the flat panel)
   for (const tv of tvs.filter((t) => /:default$/.test(t.key) && t.model !== 'panel16')) {
     const key = 'modem:' + tv.key;
+    // left floating (its TV was moved before modems went along with them): back on top of its TV
+    const old = modems.find((m) => m.key === key);
+    if (old && !tvUnder(old) && (!saved.get(key)?.pos || old.group.position.y - groundAt(old.group.position) > 0.05)) putOnTV(old, tv);
     if (items.some((i) => i.key === key) || saved.has(key)) continue;
     putOnTV(createModem(key), tv);
   }
@@ -1597,10 +1625,17 @@ async function buildWorld() {
     if (isAV(src) && avIdx(src) >= tv.inputs.length) src = SOURCE_AV;
     const hasConsole = consolesFor(tv).some((c) => c.cart);
     if (!src && hasConsole) src = 'av:' + tv.inputs.findIndex((c) => c && c.cart);
-    if (src && src !== SOURCE_CAPTURE && (src === SOURCE_OFF || isAV(src) || src.startsWith('ch:') || src.startsWith('show:'))) setTVSource(tv, src, { force: true });
-    else if (!hasConsole && channels.length) setTVSource(tv, 'ch:' + (tvs.indexOf(tv) % channels.length), { force: true });
-    else setTVSource(tv, SOURCE_AV, { force: true });
+    // every TV starts switched off; this is what it comes on with when you turn it on
+    if (src && (isAV(src) || src.startsWith('ch:') || src.startsWith('show:'))) tv.resume = src;
+    else if (!hasConsole && channels.length) tv.resume = 'ch:' + (tvs.indexOf(tv) % channels.length);
+    else tv.resume = SOURCE_AV;
+    setTVSource(tv, SOURCE_OFF, { force: true });
   }
+  // the library on the shelves: batched. Games that didn't fit wait outside the scene.
+  const atHome = (c) => c.home && !c.inConsole && !c.held && c.group.parent === scene && c.group.position.distanceTo(c.home.pos) < 0.001;
+  shelf.build(games.filter(atHome), (c) => c.home.bay);
+  for (const c of games) if (c.offShelf && !c.inConsole && !c.group.visible) shelf.stash(c);
+  applyLite();
   rebuildTargets();
 }
 
@@ -2030,6 +2065,7 @@ const xr = setupXR({
   renderer, scene, camera, settings, saveSettings,
   api: {
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
+    isParked: (it) => shelf.isParked(it),
     pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith,
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
@@ -2041,11 +2077,12 @@ const xr = setupXR({
     unlockAudio: () => { userInteracted = true; ensureAudio(); },
     onSessionStart: () => {
       userInteracted = true; ensureAudio();
+      applyLite(true);
       if (controls.isLocked) controls.unlock();
       $('#start').hidden = true; $('#menu').hidden = true;
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
     },
-    onSessionEnd: () => { if (!sit) showStart(true); },
+    onSessionEnd: () => { applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2104,6 +2141,8 @@ function frame() {
   for (const tv of tvs) updateTV(tv, now, camera.position);
   updateModems(now, camera.position);
   updateHardware(now);
+  shelf.update(camera.position);
+  renderer.shadowMap.needsUpdate = !!held || now < shadowUntil;
   updateBlow(dt);
   updateTurntable(dt);
   renderHint();
@@ -2112,7 +2151,7 @@ function frame() {
     labelTick = 0;
     let started = 0;
     for (const c of games) {
-      if (c.labelState || labelLoads > 6 || started > 3) continue;
+      if (c.labelState || labelLoads > 6 || started > 3 || shelf.isParked(c)) continue; // on the shelf only spines show
       const p = c.group.getWorldPosition(_v1);
       if (c.group.visible && p.distanceTo(camera.position) < 2.4) { loadLabel(c); started++; }
     }
@@ -2216,5 +2255,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

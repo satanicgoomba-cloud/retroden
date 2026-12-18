@@ -449,7 +449,7 @@ export function makeMediaObject(sys, labelMaterial) {
     g.userData.dims = [w, h, d];
   } else if (sys.media === 'disc') {
     const [w, h, d] = [0.142, 0.125, 0.01];
-    box(w, h, d, new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, roughness: 0.05, transmission: 0.2 }), 0, h / 2, 0, g);
+    box(w, h, d, new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, roughness: 0.05 }), 0, h / 2, 0, g);
     box(0.007, h, d * 0.98, plastic(0x111111), -w / 2 + 0.0035, h / 2, 0, g);
     labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.012, h - 0.006), labelMaterial);
     labelMesh.position.set(0.004, h / 2, d / 2 - 0.001);

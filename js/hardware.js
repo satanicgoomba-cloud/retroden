@@ -3,6 +3,7 @@
 // with your own .glb models and rename anything. Packages never leave your machine.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { mat, box, makeScreenMaterial } from './models.js';
 
 // ---------------------------------------------------------------- default hardware
@@ -48,6 +49,31 @@ export const TV_INPUTS = { console58: 1, portable74: 1, wood83: 2, black94: 2, s
 // ---------------------------------------------------------------- packages
 // A package is a folder (or .zip) with package.json + model files. See PACKAGES.md.
 const loader = new GLTFLoader();
+// Some models are far denser than anything their size needs (a controller with 200,000 triangles): thin the heavy
+// meshes out once, when the file loads. Same outline, textures and part names.
+const HEAVY = 6000;
+let simplifier = null;
+async function slim(root) {
+  const heavy = []; root.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !Object.keys(o.geometry.morphAttributes).length && (o.geometry.index?.count || o.geometry.attributes.position.count) / 3 > HEAVY) heavy.push(o); });
+  if (!heavy.length) return;
+  try {
+    simplifier = simplifier || import('https://cdn.jsdelivr.net/npm/meshoptimizer@0.22.0/meshopt_simplifier.module.js').then(async (m) => { await m.MeshoptSimplifier.ready; return m.MeshoptSimplifier; });
+    const S = await simplifier, done = new Map();
+    for (const o of heavy) {
+      if (!done.has(o.geometry)) {
+        let g = o.geometry.clone();
+        for (const n of Object.keys(g.attributes)) if (n === 'tangent') g.deleteAttribute(n);
+        if (!g.index) g = mergeVertices(g);
+        const p = g.attributes.position, flat = new Float32Array(p.count * 3);
+        for (let i = 0; i < p.count; i++) { flat[i * 3] = p.getX(i); flat[i * 3 + 1] = p.getY(i); flat[i * 3 + 2] = p.getZ(i); }
+        const [idx] = S.simplify(new Uint32Array(g.index.array), flat, 3, HEAVY * 3, 0.01);
+        if (idx.length < g.index.count * 0.8) g.setIndex(new THREE.BufferAttribute(idx, 1)); else g = o.geometry;
+        done.set(o.geometry, g);
+      }
+      o.geometry = done.get(o.geometry);
+    }
+  } catch (e) { simplifier = null; console.warn('Could not thin out a heavy model:', e.message); } // offline etc.: use it as it is
+}
 const glbCache = new Map(); // url -> THREE.Group (template)
 export const PKG = { active: [], names: {}, systems: {}, hardware: {}, controllers: {}, tvs: {}, media: {}, room: null, rooms: [], errors: [] };
 
@@ -125,6 +151,7 @@ function deepMerge(a, b) { for (const [k, v] of Object.entries(b)) { if (v && ty
 async function loadGLB(url) {
   if (glbCache.has(url)) return glbCache.get(url);
   const gltf = await loader.loadAsync(url);
+  await slim(gltf.scene);
   glbCache.set(url, gltf.scene);
   return gltf.scene;
 }
@@ -133,7 +160,7 @@ function instance(entry) {
   const tpl = glbCache.get(entry._url);
   if (!tpl) return null;
   const root = tpl.clone(true);
-  root.traverse((o) => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; if (o.material) o.material = o.material.clone(); } });
+  root.traverse((o) => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; if (o.material) { const share = o.material.uuid; o.material = o.material.clone(); o.material.userData = { ...o.material.userData, shareKey: share }; } } });
   const holder = new THREE.Group();
   if (vec3(entry.scale)) root.scale.fromArray(vec3(entry.scale)); else if (Number.isFinite(entry.scale) && entry.scale > 0) root.scale.setScalar(entry.scale);
   if (rotOf(entry.rotation)) root.rotation.set(...rotOf(entry.rotation));
@@ -329,7 +356,8 @@ export function makePackageMedia(system, labelMaterial) {
   let labelMesh = inst.find(entry.label || 'label');
   if (labelMesh && labelMesh.isMesh) {
     // glTF UVs are top-down; label textures are drawn bottom-up. Flip once per instance (geometry is shared).
-    labelMesh.geometry = labelMesh.geometry.clone();
+    const shape = labelMesh.geometry.uuid;
+    labelMesh.geometry = labelMesh.geometry.clone(); labelMesh.geometry.userData.shapeKey = shape + ':label'; // same shape for every game: drawn together on the shelf
     const uv = labelMesh.geometry.attributes.uv;
     if (uv && entry.labelFlip !== false) { for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i)); uv.needsUpdate = true; }
     labelMesh.material = labelMaterial;

@@ -90,3 +90,4 @@ h3.sec { margin: 16px 0 8px; font-size: 12px; color: var(--acc); text-transform:
 #web-bar button { padding: 5px 9px; }
 #web-bar button:disabled { opacity: .35; cursor: default; }
 #web-bar .hang { background: #5a1d22; border-color: #7a2a30; }
+#web-bar[hidden] { display: none; }

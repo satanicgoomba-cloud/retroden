@@ -129,7 +129,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     for (const it of api.items) {
       if (it.held || !it.group.parent || !it.group.visible) continue;
       const big = isBig(it);
-      it.group.getWorldPosition(_wp);
+      if (api.isParked(it)) _wp.copy(it.group.position); // on the shelf: already in world space, no matrix work for hundreds of games
+      else it.group.getWorldPosition(_wp);
       if (_wp.distanceToSquared(p) > (big ? 4 : 0.16)) continue;
       if (!visibleChain(it.group) || insideHeld(it)) continue;
       const disc = it.kind === 'console' ? it.cart?.discMesh : null;
@@ -750,6 +751,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       renderer.xr.setReferenceSpaceType(type); refType = type;
       session = s;
       await renderer.xr.setSession(s);
+      try { if (s.supportedFrameRates?.length) await s.updateTargetFrameRate([...s.supportedFrameRates].filter((r) => r >= 72).sort((a, b) => a - b)[0]); } catch { /* keeps its own rate */ } // a steady 72 beats an uneven 90
       sessionStorage.removeItem(REENTER);
       return true;
     } catch (e) {
