@@ -3,6 +3,14 @@ import * as THREE from 'three';
 
 const instances = new Map();
 let seq = 0;
+// In VR the browser stops the page's frame clock, so cores would load and then never draw. While `manual` is on the
+// room runs them from the headset's frame loop (tick) and copies their canvas straight onto the TV.
+let manual = false;
+export function driveEmus(on) {
+  manual = window.__emuManual = !!on;
+  for (const i of instances.values()) { i._last = 0; i._show(); try { i.frame.contentWindow.__rearm?.(); } catch {} }
+}
+export function tickEmus(now) { if (manual) for (const i of instances.values()) i._tick(now); }
 
 window.addEventListener('message', (e) => {
   const d = e.data;
@@ -34,17 +42,45 @@ export class EmuInstance {
     const canvas = doc && doc.querySelector('#game canvas');
     if (!canvas) return;
     this.canvas = canvas;
+    this._show();
+    this.onStart?.(this);
+  }
+  _show() { // the picture: a live copy of the canvas in VR, a captured video stream on a monitor
+    if (!this.canvas) return;
+    this._stopVideo(); this.texture?.dispose();
+    const canvas = this.canvas;
+    if (manual) {
+      this.texture = new THREE.CanvasTexture(canvas); this._size = canvas.width + 'x' + canvas.height;
+      this._filters(); return;
+    }
     const stream = canvas.captureStream(60);
     const v = document.createElement('video');
     v.muted = true; v.playsInline = true; v.srcObject = stream;
     v.play().catch(() => {});
     this.video = v;
     this.texture = new THREE.VideoTexture(v);
+    this._filters();
+  }
+  _stopVideo() { try { this.video?.srcObject?.getTracks().forEach((t) => t.stop()); } catch {} this.video = null; }
+  _filters() {
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.minFilter = THREE.LinearFilter;
     this.texture.magFilter = THREE.NearestFilter;
     this.texture.generateMipmaps = false;
-    this.onStart?.(this);
+  }
+  _tick(now) { // run the core at 60 frames a second, whatever the headset's rate is
+    const w = this.frame.contentWindow; if (!w?.__tick) return;
+    this._due = Math.min(2, (this._due || 0) + (this._last ? now - this._last : 17) * 0.06); this._last = now;
+    let n = Math.floor(this._due + 0.02); if (!n) return;
+    this._due -= n;
+    if (this._cost > 6) n = 1; // a heavy core: don't pile up extra frames
+    const t = performance.now();
+    for (let i = 0; i < n; i++) w.__tick();
+    this._cost = (performance.now() - t) / n;
+    if (!this.canvas || !this.texture) return;
+    const size = this.canvas.width + 'x' + this.canvas.height;
+    if (size !== this._size) { this._size = size; this.texture.dispose(); } // new resolution: new texture storage
+    this.texture.needsUpdate = true;
   }
   send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
   input(index, value) { this.send({ type: 'input', index, value }); }
@@ -55,7 +91,8 @@ export class EmuInstance {
   flush() { return new Promise((res) => { this._flushed = res; this.send({ type: 'flush' }); setTimeout(res, 1200); }); }
   get emulator() { try { return this.frame.contentWindow.EJS_emulator; } catch { return null; } }
   updateAspect() {
-    if (this.video && this.video.videoWidth) this.aspect = this.video.videoWidth / this.video.videoHeight;
+    if (manual && this.canvas) this.aspect = this.canvas.width / this.canvas.height || 4 / 3;
+    else if (this.video && this.video.videoWidth) this.aspect = this.video.videoWidth / this.video.videoHeight;
     return this.aspect;
   }
   setGamepad(on) { try { this.frame.contentWindow.__active = on; } catch {} }
@@ -82,7 +119,7 @@ export class EmuInstance {
   pause(p) { try { const e = this.emulator; if (!e) return; p ? e.pause?.() : e.play?.(); } catch {} }
   destroy() {
     instances.delete(this.id);
-    try { this.video?.srcObject?.getTracks().forEach((t) => t.stop()); } catch {}
+    this._stopVideo();
     this.texture?.dispose();
     this.frame.remove();
   }

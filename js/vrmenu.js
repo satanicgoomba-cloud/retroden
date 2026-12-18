@@ -106,6 +106,8 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   /* ---------------- state ---------------- */
   const menu = new Panel(1.0, 0.9, 1000);
   const toastPanel = new Panel(0.9, 0.44, 1001);
+  const kb = new Panel(1.0, 0.44, 1001); // keyboard for web pages on the TVs
+  let kbOn = null, kbShift = false, kbSym = false, kbHover = new Set();
   let open_ = false, tab = 'games', status = '', sysFilter = '', chipOff = 0, refreshT = 0;
   const scroll = { games: 0, live: 0, room: 0, web: 0 };
   let hoverIds = new Set();
@@ -402,38 +404,64 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   }
   function close() { open_ = false; menu.mesh.visible = false; hideRays(); hoverIds = new Set(); }
 
+  /* ---------------- keyboard ---------------- */
+  const ROWS = { abc: ['1234567890', 'qwertyuiop', "asdfghjkl'", 'zxcvbnm,.'], sym: ['1234567890', '!@#$%^&*()', '-_=+[]{};:', '"/\\|<>?~'] };
+  kb.draw = (g, p) => {
+    rr(g, 2, 2, p.W - 4, p.H - 4, 18); g.fillStyle = C.bg; g.fill(); g.strokeStyle = C.line; g.lineWidth = 2; g.stroke();
+    const type = (key) => () => { kbOn?.key(key); if (kbShift) { kbShift = false; kb.redraw(kbHover); } };
+    const K = (p.W - 24) / 10, H = (p.H - 24) / 5;
+    const key = (id, col, row, span, label, fn, o) => p.button('k' + id, 12 + col * K + 2, 12 + row * H + 2, span * K - 4, H - 4, label, fn, { size: 24, ...o });
+    ROWS[kbSym ? 'sym' : 'abc'].forEach((r, i) => [...r].forEach((ch, k) => { const c = kbShift && !kbSym ? ch.toUpperCase() : ch; key(i + '-' + k, k + (i === 3 ? (kbSym ? 0.5 : 1) : 0), i, 1, c, type(c)); }));
+    if (!kbSym) key('shift', 0, 3, 1, '⇧', () => { kbShift = !kbShift; kb.redraw(kbHover); }, { selected: kbShift });
+    key('sym', 0, 4, 1.4, kbSym ? 'abc' : '#+=', () => { kbSym = !kbSym; kb.redraw(kbHover); }, { size: 20 });
+    key('space', 1.4, 4, 3.2, 'space', type(' '), { size: 20 });
+    key('com', 4.6, 4, 1.2, '.com', () => kbOn?.text('.com'), { size: 20 });
+    key('back', 5.8, 4, 1.2, '⌫', type('Backspace'));
+    key('enter', 7, 4, 1.6, 'Enter', type('Enter'), { style: 'primary', size: 20 });
+    key('hide', 8.6, 4, 1.4, 'Hide', () => kbOn?.close(), { size: 20 });
+  };
+  /** Shows the keyboard in front of you, below eye level. on = { key(name), text(string), close() }, or null to hide it. */
+  function keyboard(on) {
+    kbOn = on; kbShift = kbSym = false; kbHover = new Set(); kb.mesh.visible = !!on;
+    if (!on) { for (const st of rays.values()) if (st.hit?.panel === kb) { st.hit = null; st.line.visible = st.dot.visible = false; } return; }
+    const { p, f } = head();
+    kb.mesh.position.copy(p).addScaledVector(f, 0.72); kb.mesh.position.y = p.y - 0.46;
+    kb.mesh.lookAt(p); kb.mesh.updateMatrixWorld();
+    kb.redraw(kbHover);
+  }
+
   /* ---------------- per-frame ---------------- */
   function update(dt, controllers) {
     dt = Math.min(Math.max(dt || 0, 0), 0.1);
     updateToasts(dt);
-    if (!open_) { hideRays(); return; }
+    if (!open_ && !kbOn) { hideRays(); return; }
     refreshT += dt;
-    if (refreshT > 1) { refreshT = 0; menu.redraw(hoverIds); } // pick up data changes (library loading, etc.)
-    const seen = new Set(), hov = new Set();
+    if (open_ && refreshT > 1) { refreshT = 0; menu.redraw(hoverIds); } // pick up data changes (library loading, etc.)
+    const seen = new Set(), hov = new Set(), kHov = new Set(), shown = [...(open_ ? [menu] : []), ...(kbOn ? [kb] : [])];
     for (const c of controllers || []) {
       if (!c || !c.ray) continue;
       const st = rayState(c.index); seen.add(c.index);
       st.gamepad = c.gamepad || null;
       raycaster.set(c.ray.origin, c.ray.direction.clone().normalize());
-      const hit = raycaster.intersectObject(menu.mesh, false)[0];
+      const hit = raycaster.intersectObjects(shown.map((x) => x.mesh), false)[0];
       if (!hit) { st.hit = null; st.lastId = null; st.line.visible = st.dot.visible = false; }
       else {
-        const b = menu.hitAt(hit.uv);
-        st.hit = { b, point: hit.point };
+        const panel = hit.object === kb.mesh ? kb : menu, b = panel.hitAt(hit.uv);
+        st.hit = { b, point: hit.point, panel };
         const pos = st.line.geometry.attributes.position;
         pos.setXYZ(0, c.ray.origin.x, c.ray.origin.y, c.ray.origin.z);
         pos.setXYZ(1, hit.point.x, hit.point.y, hit.point.z); pos.needsUpdate = true;
         st.line.geometry.computeBoundingSphere();
         st.line.visible = true; st.dot.visible = true; st.dot.position.copy(hit.point);
         const id = b ? b.id : null;
-        if (id) hov.add(id);
+        if (id) (panel === kb ? kHov : hov).add(id);
         if (id && id !== st.lastId) pulse(c.gamepad, 0.15, 12);
         st.lastId = id;
       }
       // right thumbstick up/down scrolls the current list (any stick while that hand points at the menu)
       const ax = c.gamepad?.axes;
       const sy = ax ? (ax.length >= 4 ? ax[3] : ax[1]) || 0 : 0;
-      if ((c.handedness === 'right' || st.hit) && Math.abs(sy) > 0.35 && scroll[tab] !== undefined) {
+      if (open_ && st.hit?.panel !== kb && (c.handedness === 'right' || st.hit) && Math.abs(sy) > 0.35 && scroll[tab] !== undefined) {
         const total = tab === 'games' ? gameList().list.length : tab === 'live' ? safe(() => data.channels().length, 0) : tab === 'web' ? safe(() => { const w = data.web?.(); return w ? (w.controls || []).length + (w.bookmarks || []).length : 0; }, 0) : safe(() => data.roomStyles().length, 0);
         const rows = tab === 'games' ? LIST_ROWS : 6;
         scrollBy(tab, Math.sign(sy) * (Math.abs(sy) - 0.3) * dt * 12, total, rows);
@@ -441,11 +469,12 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     }
     for (const [i, st] of rays) if (!seen.has(i)) { st.hit = null; st.line.visible = st.dot.visible = false; }
     const changed = hov.size !== hoverIds.size || [...hov].some((id) => !hoverIds.has(id));
-    if (changed) { hoverIds = hov; menu.redraw(hoverIds); }
+    if (open_ && changed) { hoverIds = hov; menu.redraw(hoverIds); }
+    if (kbOn && (kHov.size !== kbHover.size || [...kHov].some((id) => !kbHover.has(id)))) { kbHover = kHov; kb.redraw(kbHover); }
   }
 
   function handleSelect(index) {
-    if (!open_) return false;
+    if (!open_ && !kbOn) return false;
     const st = rays.get(index);
     if (!st || !st.hit) return false;
     const b = st.hit.b;
@@ -465,7 +494,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   function dispose() {
     close();
-    menu.dispose(); toastPanel.dispose();
+    menu.dispose(); kb.dispose(); toastPanel.dispose();
     for (const st of rays.values()) {
       scene.remove(st.line, st.dot);
       st.line.geometry.dispose(); st.line.material.dispose(); st.dot.geometry.dispose(); st.dot.material.dispose();
@@ -479,6 +508,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     isOpen: () => open_,
     update, handleSelect, toast, setStatus, dispose,
     /** Extra: true while controller `index`'s ray is on the open menu (hide your own laser / skip grab hints). */
-    isHovering: (index) => !!(open_ && rays.get(index)?.hit),
+    isHovering: (index) => !!((open_ || kbOn) && rays.get(index)?.hit),
+    keyboard, keyboardOpen: () => !!kbOn,
   };
 }

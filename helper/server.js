@@ -12,7 +12,7 @@ const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 const { createWeb } = require('./web.js');
 
-const VERSION = '1.5.1';
+const VERSION = '1.5.2';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');

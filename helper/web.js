@@ -268,7 +268,10 @@ function createWeb({ stateDir, helperUrl, chromeApp, localHosts = () => [], log 
     const t = need(tv);
     const h = await cmd('Page.getNavigationHistory', {}, t.sessionId);
     const cur = h.entries[h.currentIndex] || {};
-    return { url: cur.url || '', title: cur.title || '', back: h.currentIndex > 0 && h.entries[h.currentIndex - 1].url !== 'about:blank', forward: h.currentIndex < h.entries.length - 1 };
+    // is the page waiting for typing? (so the headset can bring up its keyboard)
+    const editable = await evaluate(t.sessionId, `(() => { let e = document.activeElement; for (let i = 0; e && i < 8; i++) { const n = e.shadowRoot?.activeElement || (e.tagName === 'IFRAME' && e.contentDocument?.activeElement); if (!n) break; e = n; }
+      return !!e && (e.isContentEditable || e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(e.type))); })()`).catch(() => false);
+    return { editable: editable === true, url: cur.url || '', title: cur.title || '', back: h.currentIndex > 0 && h.entries[h.currentIndex - 1].url !== 'about:blank', forward: h.currentIndex < h.entries.length - 1 };
   }
   async function close({ tv }) {
     const t = tabs.get(tv); tabs.delete(tv); touch();

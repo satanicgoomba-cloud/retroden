@@ -118,6 +118,7 @@ export function createWebTV({ helper, ensureAudio, toast }) {
     while (w.queue.length && tv.web === w) {
       const events = w.queue.splice(0, 40);
       await post('input', { tv: tv.key, events }).catch(() => {});
+      if (events.some((e) => e.t === 'up')) setTimeout(() => refreshState(tv), 250); // a text box may have been clicked
       if (events.some((e) => e.t === 'up' || e.t === 'key')) setTimeout(() => refreshState(tv), 900);
     }
     w.flushing = false;
@@ -131,7 +132,7 @@ export function createWebTV({ helper, ensureAudio, toast }) {
   async function refreshState(tv) {
     if (!tv.web) return;
     const s = await post('state', { tv: tv.key }).catch(() => null);
-    if (s && !s.error && tv.web) { tv.web.url = s.url; tv.web.title = s.title; tv.web.back = s.back; tv.web.forward = s.forward; tv.web.onState?.(); }
+    if (s && !s.error && tv.web) { tv.web.url = s.url; tv.web.title = s.title; tv.web.editable = !!s.editable; tv.web.back = s.back; tv.web.forward = s.forward; tv.web.onState?.(); }
   }
 
   return { online, offline, ready, updateAudio, hitToPage, pagePoint, send, nav, refreshState };

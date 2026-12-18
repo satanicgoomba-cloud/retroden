@@ -3,7 +3,7 @@ import { PointerLockControls } from 'three/addons/controls/PointerLockControls.j
 import * as M from './models.js';
 import * as HW from './hardware.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
-import { EmuInstance, captureWindowTexture } from './emu.js';
+import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 import { setupXR } from './xr.js';
@@ -649,7 +649,7 @@ async function dialUp(modem) {
     await Promise.all([webTV.online(tv, modem.lastUrl || WEB_HOME), sound]);
     if (modem.state !== 'dialing') return; // hung up while dialing
     modem.state = 'online';
-    tv.web.onState = () => { modem.lastUrl = tv.web?.url || modem.lastUrl; if (sit?.tv === tv && sit.kind === 'browse') renderWebBar(); };
+    tv.web.onState = () => { modem.lastUrl = tv.web?.url || modem.lastUrl; xr.webFocus(tv, !!tv.web?.editable, sit?.tv === tv || (lastWebClick.tv === tv && performance.now() - lastWebClick.at < 4000)); if (sit?.tv === tv && sit.kind === 'browse') renderWebBar(); };
     setTVSource(tv, SOURCE_WEB, { force: true });
     toast(`${tv.m.name} is online. Click the screen to use it, or E to sit and browse.`);
   } catch (e) {
@@ -689,8 +689,10 @@ function updateModems(now, camPos) {
   }
 }
 // pointing at a web TV: clicks from the crosshair (desktop) or a laser (VR)
+const lastWebClick = { tv: null, at: 0 };
 function webClickAt(tv, hit) {
   const p = webTV.hitToPage(tv, hit); if (!p) return false;
+  lastWebClick.tv = tv; lastWebClick.at = performance.now();
   webTV.send(tv, { t: 'move', ...p }); webTV.send(tv, { t: 'down', ...p }); webTV.send(tv, { t: 'up', ...p });
   return true;
 }
@@ -2077,12 +2079,12 @@ const xr = setupXR({
     unlockAudio: () => { userInteracted = true; ensureAudio(); },
     onSessionStart: () => {
       userInteracted = true; ensureAudio();
-      applyLite(true);
+      applyLite(true); driveEmus(true);
       if (controls.isLocked) controls.unlock();
       $('#start').hidden = true; $('#menu').hidden = true;
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
     },
-    onSessionEnd: () => { applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
+    onSessionEnd: () => { driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2138,6 +2140,7 @@ function frame() {
     const base = held.kind === 'record' ? 1.1 : held.kind === 'console' && held.m.kind === 'handheld' ? -0.15 : 0.12;
     held.group.rotation.set(base, heldRot, 0);
   }
+  tickEmus(now);
   for (const tv of tvs) updateTV(tv, now, camera.position);
   updateModems(now, camera.position);
   updateHardware(now);
@@ -2255,5 +2258,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

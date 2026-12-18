@@ -11,6 +11,24 @@
   const real = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
   window.__active = false;
   navigator.getGamepads = () => (window.__active ? real() : [null, null, null, null]);
+  // ---- in VR the browser stops the page's own frame clock (requestAnimationFrame), which is what a core runs on:
+  // the room then calls __tick from the headset's frame loop instead (js/emu.js).
+  const manual = () => { try { return !!parent.__emuManual; } catch { return false; } };
+  const realRAF = window.requestAnimationFrame.bind(window);
+  let waiting = new Map(), rafId = 0, armed = false;
+  const run = (ts) => { const now = waiting; waiting = new Map(); for (const f of now.values()) { try { f(ts); } catch (e) { if (e !== 'unwind') setTimeout(() => { throw e; }); } } };
+  const arm = () => { if (armed) return; armed = true; realRAF((ts) => { armed = false; if (!manual()) run(ts); }); };
+  window.requestAnimationFrame = (f) => { waiting.set(++rafId, f); if (!manual()) arm(); return rafId; };
+  window.cancelAnimationFrame = (id) => { waiting.delete(id); };
+  window.__tick = () => run(performance.now());
+  window.__rearm = () => { if (!manual() && waiting.size) arm(); };
+  // the page can count as hidden while the headset shows the room: keep the core running
+  const vis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState'), hid = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  Object.defineProperty(document, 'visibilityState', { get: () => (manual() ? 'visible' : vis.get.call(document)) });
+  Object.defineProperty(document, 'hidden', { get: () => (manual() ? false : hid.get.call(document)) });
+  // keep the last picture readable, so the room can copy it onto the TV at any moment
+  const getCtx = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, o) { return getCtx.call(this, type, /^webgl/.test(type) ? { ...o, preserveDrawingBuffer: true } : o); };
   const q = new URLSearchParams(location.search);
   window.__id = q.get('id');
   window.EJS_player = '#game';

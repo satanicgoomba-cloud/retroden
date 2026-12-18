@@ -438,6 +438,45 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     }
   }
 
+  const onPanel = (h) => !!menu?.isHovering?.(h.index); // pointing at the menu or the keyboard
+  // the TV you're sitting at (and the console you're playing on it) stays put: gripping there isn't meant for it
+  const seatedAt = (it) => !!sitState && !!it && (it === sitState.sit.tv || it === sitState.sit.console);
+  const reach = (h) => { const n = nearest(gripPos(h), NEAR_GRAB); return n && !seatedAt(n.item) ? n : null; };
+  function gripDown(h) {
+    activeHand = h;
+    const other = hands.find((x) => x !== h && x.holding);
+    if (!h.holding && other && centerOf(other.holding).distanceTo(gripPos(h)) < 0.15) { // hand to hand
+      const it = other.holding; other.holding = null; other.follow = null;
+      pending = { hand: h, near: true, world: null }; try { attach(it); } finally { pending = null; }
+      pulse(h.src, 0.4, 25);
+    } else if (!h.holding && other) { // one thing at a time (main.js keeps a single held item): don't drop the other hand's
+      const near = reach(h);
+      if (near || h.ray?.item) { pulse(h.src, 0.8, 60); api.toast(`Your other hand is holding ${nameOf(other.holding)}. Let go of it first.`); }
+    } else if (!h.holding) {
+      const near = reach(h);
+      if (near) grab(h, near.item, true);
+      else if (h.ray?.item && !onPanel(h)) {
+        const con = h.ray.item, disc = con.kind === 'console' ? con.cart?.discMesh : null;
+        grab(h, disc && isUnder(h.ray.hit.object, disc) ? con.cart : con, false); // pointing at a disc in a tray takes the disc
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- typing on a web TV
+  let kbTv = null, kbSit = null, kbAuto = false; const kbHead = new THREE.Vector3();
+  function keyboard(tv, auto = false) {
+    kbTv = tv; kbAuto = auto; kbSit = api.getSit();
+    if (!tv) return menu?.keyboard(null);
+    kbHead.copy(camera.position);
+    menu?.keyboard({ key: (key) => api.webSend(tv, { t: 'key', key }), text: (text) => api.webSend(tv, { t: 'text', text }), close: () => keyboard(null) });
+  }
+  /** The page on a TV reports whether a text box is selected; `mine` = you're sitting at it or just clicked on it. */
+  function webFocus(tv, editable, mine) {
+    if (!on) return;
+    if (editable && mine && !kbTv) keyboard(tv, true);
+    else if (!editable && kbTv === tv && kbAuto) keyboard(null);
+  }
+
   // ---------------------------------------------------------------- per frame
   let target = null, blowKey = false;
   function update(dt) {
@@ -476,6 +515,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const pw = api.playingWith();
     const menuOpen = !!menu?.isOpen();
     const L = handBy('left'), R = handBy('right');
+    if (kbTv && (!kbTv.web || api.getSit() !== kbSit || pw || (!sit && kbHead.distanceTo(camera.position) > 1))) keyboard(null); // you walked off
 
     // ---------- playing: Touch controllers are the game pad
     const playEmu = pw?.emu || (sit && sit.kind === 'play' ? sit.console?.emu : null) || null;
@@ -504,21 +544,27 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       bothGripT = both ? bothGripT + dt : 0;
       if (bothGripT > 1) { bothGripT = 0; api.exitSit(); }
       // letting go of the grip still puts down what that hand carried in
-      for (const h of hands) if (up(h, 'grip') && h.holding) release(h);
+      for (const h of hands) {
+        if (!h.src) continue;
+        if (down(h, 'grip')) gripDown(h); // things within reach, or pointed at
+        if (up(h, 'grip') && h.holding) release(h);
+        if (sit.kind !== 'play' && down(h, 'trigger') && !onPanel(h) && !h.webPoint && (h.holding || h.target?.item)) { activeHand = h; runAction(triggerActions(h).click, h); }
+      }
       if (sit.kind === 'browse' && sit.tv.web) { // a web TV: the lasers are the mouse, the right stick scrolls
         for (const h of hands) {
           if (!h.src) continue;
-          if (menuOpen && menu.isHovering?.(h.index)) { if (down(h, 'trigger')) menu.handleSelect(h.index); continue; }
+          if (onPanel(h)) { if (down(h, 'trigger')) menu.handleSelect(h.index); continue; }
           const p = h.webPoint;
           if (p && (h.webMoved || 0) + 0.033 < performance.now() / 1000) { h.webMoved = performance.now() / 1000; api.webSend(sit.tv, { t: 'move', b: h.btn.trigger ? 1 : 0, ...p }); }
-          if (p && down(h, 'trigger')) { api.webSend(sit.tv, { t: 'down', ...p }); pulse(h.src, 0.3, 15); }
-          if (up(h, 'trigger')) api.webSend(sit.tv, { t: 'up', ...(p || h.lastWebPoint || { x: 0.5, y: 0.5 }) });
+          if (p && down(h, 'trigger')) { h.webDown = true; api.webSend(sit.tv, { t: 'down', ...p }); pulse(h.src, 0.3, 15); }
+          if (up(h, 'trigger') && h.webDown) { h.webDown = false; api.webSend(sit.tv, { t: 'up', ...(p || h.lastWebPoint || { x: 0.5, y: 0.5 }) }); } // only clicks that began on the page (not on a keyboard key)
           if (p) h.lastWebPoint = p;
         }
         const ry = menuOpen ? 0 : R?.axes[1] || 0;
         if (Math.abs(ry) > 0.25) api.webSend(sit.tv, { t: 'wheel', ...(R?.webPoint || { x: 0.5, y: 0.5 }), dx: 0, dy: ry * 900 * dt });
         if ((R && down(R, 'b')) || (L && down(L, 'b'))) api.exitSit();
         if (R && down(R, 'a')) api.webNav(sit.tv, 'back');
+        if (L && down(L, 'a')) keyboard(kbTv ? null : sit.tv);
         if (L && down(L, 'stick')) toggleMenu();
         const lx = L?.axes[0] || 0, ly = L?.axes[1] || 0;
         if (Math.hypot(lx, ly) > 0.6 && !menuOpen) api.exitSit();
@@ -542,28 +588,10 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         if (!h.src) continue;
         if (down(h, 'trigger')) {
           activeHand = h;
-          if (menuOpen && menu.handleSelect(h.index)) { /* menu click */ }
+          if (menu?.handleSelect(h.index)) { /* menu or keyboard click */ }
           else if (!runAction(triggerActions(h).click, h)) { /* nothing to press */ }
         }
-        if (down(h, 'grip')) {
-          activeHand = h;
-          const other = hands.find((x) => x !== h && x.holding);
-          if (!h.holding && other && centerOf(other.holding).distanceTo(gripPos(h)) < 0.15) { // hand to hand
-            const it = other.holding; other.holding = null; other.follow = null;
-            pending = { hand: h, near: true, world: null }; try { attach(it); } finally { pending = null; }
-            pulse(h.src, 0.4, 25);
-          } else if (!h.holding && other) { // one thing at a time (main.js keeps a single held item): don't drop the other hand's
-            const near = nearest(gripPos(h), NEAR_GRAB);
-            if (near || h.ray?.item) { pulse(h.src, 0.8, 60); api.toast(`Your other hand is holding ${nameOf(other.holding)}. Let go of it first.`); }
-          } else if (!h.holding) {
-            const near = nearest(gripPos(h), NEAR_GRAB);
-            if (near) grab(h, near.item, true);
-            else if (h.ray?.item && !(menuOpen && menu.isHovering?.(h.index))) {
-              const con = h.ray.item, disc = con.kind === 'console' ? con.cart?.discMesh : null;
-              grab(h, disc && isUnder(h.ray.hit.object, disc) ? con.cart : con, false); // pointing at a disc in a tray takes the disc
-            }
-          }
-        }
+        if (down(h, 'grip')) gripDown(h);
         if (up(h, 'grip') && h.holding) release(h);
         if (down(h, 'a')) runAction(eAction(h), h);
         if (down(h, 'b')) h.yDown = performance.now();
@@ -614,16 +642,17 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       h.laser.visible = h.dot.visible = false;
       if (!h.src) { h.target = null; continue; }
       const r = rayOf(h);
-      h.ray = pw || sit ? null : api.pick(r.origin, r.direction);
-      h.near = h.holding || pw || sit ? null : nearest(gripPos(h), NEAR_GRAB);
+      h.ray = pw ? null : api.pick(r.origin, r.direction);
+      if (seatedAt(h.ray?.item)) h.ray = null;
+      h.near = h.holding || pw ? null : reach(h);
       const touch = h.holding || pw || sit ? null : nearest(tipPos(h), TOUCH);
       h.touch = touch;
       h.target = touch ? { item: touch.item, hit: { object: touch.mesh, point: tipPos(h) }, normal: new THREE.Vector3(0, 1, 0), part: touch.mesh.name } : h.ray;
       if (h.holding) { updateFollow(h); h.grip.updateMatrixWorld(true); }
-      const menuHover = menuOpen && menu.isHovering?.(h.index);
+      const menuHover = onPanel(h);
       // laser: only when it points at something to grab or press, and nothing is in reach
-      if (!menuHover && !pw && !sit && h.ray?.item && !h.near && !touch && !h.holding) {
-        const A = triggerActions(h);
+      if (!menuHover && !pw && h.ray?.item && !h.near && !touch && !h.holding) {
+        const A = sit?.kind === 'play' ? {} : triggerActions(h); // while playing the trigger is a game button
         h.laser.material.color.setHex(A.click?.[1] ? 0xffb000 : 0x37c6ff);
         const pos = h.laser.geometry.attributes.position;
         pos.setXYZ(0, r.origin.x, r.origin.y, r.origin.z);
@@ -659,6 +688,10 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     // ---------- hint label (right hand first)
     if (pw) hint = [{ lines: [`Playing ${pw.cart?.game.name || pw.m.name}`, 'A B X Y · triggers L/R · stick clicks Select/Start',
       (playGripSeen ? 'Let go of the grips to put it down' : 'Squeeze and release a grip to put it down') + (pw.m.kind === 'handheld' ? ' · hold both stick clicks: power off' : '')], h: R || L }];
+    else if (sit && [R, L].some((h) => h && (h.holding || h.near?.item || h.target?.item))) {
+      const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
+      if (lines) hint = [{ lines, h }];
+    } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
     else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, 'A B X Y · triggers L/R · stick clicks Sel/Start', 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
@@ -683,8 +716,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const acts = [];
       if (rc) acts.push('Let go: ' + rc.label);
       if (A.click && A.click[0] !== 'Place' && A.click[1]) acts.push('Trigger: ' + A.click[0]);
-      if (A.e?.[1]) acts.push('A: ' + A.e[0]);
-      if (A.q && /^Put back/.test(A.q[0])) acts.push('B: ' + A.q[0]);
+      if (A.e?.[1] && !sitState) acts.push('A: ' + A.e[0]);
+      if (A.q && /^Put back/.test(A.q[0]) && !sitState) acts.push('B: ' + A.q[0]);
       lines.push(acts.length ? acts.join(' · ') : 'Let go of the grip to put it down');
       return lines;
     }
@@ -695,9 +728,9 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const title = (t?.item === it && api.actionsFree(t).title) || nameOf(it);
     const acts = [];
     if (near || t?.item) acts.push('Grip: ' + (it.kind === 'cart' && it.inConsole ? 'pull out' : 'grab'));
-    if (A.click?.[1]) acts.push('Trigger: ' + A.click[0]);
-    if (Ae?.[1]) acts.push('A: ' + Ae[0]);
-    if (it.kind === 'tv') acts.push('B/Y: channel');
+    if (A.click?.[1] && sitState?.sit.kind !== 'play') acts.push('Trigger: ' + A.click[0]);
+    if (Ae?.[1] && !sitState) acts.push('A: ' + Ae[0]);
+    if (it.kind === 'tv' && !sitState) acts.push('B/Y: channel');
     return [title, acts.join(' · ')];
   }
   function nameOf(it) {
@@ -783,7 +816,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     on = false; session = null; baseRef = null; padRelease(); hideArc(); label.set([], null);
     renderer.xr.setReferenceSpace(null);
     for (const h of hands) { h.laser.visible = h.dot.visible = false; h.holding = null; h.follow = null; }
-    menu?.close();
+    keyboard(null); menu?.close();
     api.setToastHook(null);
     if (api.getSit()) api.clearSit();
     sitState = null;
@@ -824,7 +857,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   return {
     get on() { return on; },
     get target() { return target; },
-    update, attach, drop: (item) => drop(item), boot, enter,
+    update, attach, drop: (item) => drop(item), boot, enter, webFocus,
     libraryReady: () => { libKnown = true; libStatus(); },
     exit: () => session?.end(),
     setComfort: (k, v) => setComfort(k, v),
