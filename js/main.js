@@ -9,6 +9,7 @@ import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './l
 import { setupXR } from './xr.js';
 import * as GD from './gdrive.js';
 import { createShelf, spineMesh } from './shelf.js';
+import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
 const $ = (s) => document.querySelector(s);
@@ -24,11 +25,11 @@ const helper = {
   drive: false, // no Mac helper: the library comes from your Google Drive (js/gdrive.js)
   get mac() { return this.ok && !this.drive; }, // things only the Mac helper does: archive.org relay, native RetroArch, room sync
   async get(p) {
-    if (this.drive) return p === '/api/state' ? null : GD.get(p);
+    if (this.drive) return p.startsWith('/api/state') ? null : GD.get(p);
     const r = await fetch(this.base + p); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json();
   },
   async post(p, b) {
-    if (this.drive) return p === '/api/state' ? { ok: true } : { error: 'Change this on the Mac' };
+    if (this.drive) return p.startsWith('/api/state') ? { ok: true } : { error: 'Change this on the Mac' };
     const r = await fetch(this.base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }); return r.json();
   },
   file(root, path) { return this.drive ? GD.fileUrl(root, path) : `${this.base}/file?root=${root}&path=${encodeURIComponent(path)}`; },
@@ -117,6 +118,8 @@ let room, turntable, nowPlayingSpot, bookcases = [];
 // Room styles come from packages ("rooms"); settings.roomStyle is '<package id>:<room key>', '' = Classic.
 const HIDEABLE = ['couch', 'lamp', 'rug', 'posters', 'coffeeTable'];
 let hiddenTops = [];
+let L = layoutFor(null); // this room's floor plan (js/layouts.js)
+const rad = THREE.MathUtils.degToRad;
 const activeRoomStyle = () => (settings.roomStyle && HW.PKG.rooms.find((r) => r.id === settings.roomStyle)) || null;
 async function buildRoom() {
   const custom = {};
@@ -126,9 +129,10 @@ async function buildRoom() {
   }
   const style = activeRoomStyle();
   const hide = new Set((style?.hide || []).filter((k) => HIDEABLE.includes(k)));
+  L = layoutFor(style);
   let rs = null;
   if (style) {
-    rs = { ...style, hide: [...hide] };
+    rs = { ...style, hide: [...hide], window: L.window };
     await Promise.all(['floor', 'wall', 'wainscot', 'ceiling', 'baseboard', 'rug'].map(async (k) => {
       const o = style[k]; if (!o?._url) return;
       const map = await loadTex(o._url);
@@ -140,43 +144,47 @@ async function buildRoom() {
   scene.add(room.group);
   room.group.traverse((o) => { if (o.name === 'floor') surfaces.push(o); });
 
-  // TV wall stand (north)
-  addStatic(at(M.makeLowStand(3.7, 0.5, 0.85), 0, 0, -3.07));
+  for (const [x, z, r, w, h, d] of L.stands) addStatic(at(M.makeLowStand(w, h, d), x, 0, z, rad(r)));
   // where hidden furniture would have been: things saved on top of it get put down on whatever is there now
   hiddenTops = [hide.has('couch') && [-1.15, 1.15, 1.25, 2.25], hide.has('coffeeTable') && [-0.6, 0.6, 0.22, 0.88]].filter(Boolean);
-  if (!hide.has('couch')) addStatic(at(M.makeCouch(), 0, 0, 1.75));
-  if (!hide.has('coffeeTable')) addStatic(at(M.makeTable(1.1, 0.42, 0.55, 'coffee', '#4a2e18'), 0, 0, 0.55));
-  addStatic(at(M.makeTable(0.8, 0.55, 0.55, 'side', '#5b3a1e'), -3.4, 0, 0.35, Math.PI / 2));
-  addStatic(at(M.makeTable(0.9, 0.6, 0.75, 'corner', '#3b2717'), -3.05, 0, 2.85, Math.PI * 0.75));
-  const cred = addStatic(at(M.makeLowStand(1.6, 0.62, 0.5), 1.7, 0, 3.22, Math.PI));
-  if (!hide.has('lamp')) { const lamp = M.makeLamp(); at(lamp, -1.4, 0, 2.6); scene.add(lamp); }
+  if (L !== layoutFor(null)) hiddenTops = []; // (only the classic plan has them there)
+  if (L.couch && !hide.has('couch')) addStatic(at(M.makeCouch(), L.couch[0], 0, L.couch[1], rad(L.couch[2])));
+  if (L.coffee && !hide.has('coffeeTable')) addStatic(at(M.makeTable(1.1, 0.42, 0.55, 'coffee', '#4a2e18'), L.coffee[0], 0, L.coffee[1], rad(L.coffee[2])));
+  for (const [x, z, r, w, h, d, c] of L.tables) addStatic(at(M.makeTable(w, h, d, 'table' + c, c), x, 0, z, rad(r)));
+  if (L.lamp && !hide.has('lamp')) { const lamp = M.makeLamp(); at(lamp, L.lamp[0], 0, L.lamp[1]); scene.add(lamp); }
 
-  // bookcases (east wall) for your game library
-  for (let i = 0; i < 4; i++) {
+  // bookcases for your game library
+  for (const [x, z, r] of L.shelves) {
     const bc = M.makeBookcase(1.45, 2.2, 0.32, 6);
-    at(bc.group, 3.83, 0, -2.6 + i * 1.5, -Math.PI / 2);
+    at(bc.group, x, 0, z, rad(r));
     addStatic(bc.group); bookcases.push(bc);
   }
+  shelfLight.position.set(L.shelfLights[0][0], 2.45, L.shelfLights[0][1]); shelfLight2.position.set(L.shelfLights[1][0], 2.4, L.shelfLights[1][1]);
+  camera.position.set(L.spawn[0], 1.62, L.spawn[1]); camera.rotation.set(0, rad(L.spawn[2] - 180), 0, 'YXZ');
   // posters
   const posterTexs = [];
   for (const p of hide.has('posters') ? [] : customAssets.posters.slice(0, 7)) { const t = await loadTex(helper.file('custom', p)); if (t) posterTexs.push(t); }
-  const spots = [[-1.6, 1.85, -3.49, 0], [1.6, 1.9, -3.49, 0], [-3.99, 1.7, -2.2, Math.PI / 2], [-3.99, 1.75, 1.4, Math.PI / 2], [0.6, 1.7, 3.49, Math.PI], [2.9, 1.75, 3.49, Math.PI], [0, 2.05, -3.49, 0]];
+  const spots = L.posters;
   // only your own posters (Custom/Posters); no built-in ones
-  posterTexs.forEach((t, i) => {
+  posterTexs.slice(0, spots.length).forEach((t, i) => {
     const [x, y, z, r] = spots[i];
     const ar = t.image ? t.image.width / t.image.height : 400 / 560;
     const h = 0.7, w = h * ar;
-    scene.add(at(M.makePoster(t, w, h), x, y, z, r));
+    scene.add(at(M.makePoster(t, w, h), x, y, z, rad(r)));
   });
 
-  // turntable + speakers on the credenza
+  // turntable + speakers on the credenza (positions are relative to the credenza, which faces into the room)
+  const cred = new THREE.Object3D(); at(cred, L.turntable[0], 0, L.turntable[1], rad(L.turntable[2])); cred.updateMatrixWorld(true);
+  const onCred = (x, y, z) => cred.localToWorld(new THREE.Vector3(x, y, z)), credR = cred.rotation.y;
+  const put = (o, x, y, z) => { o.position.copy(onCred(x, y, z)); o.rotation.y = credR; return o; };
+  addStatic(put(M.makeLowStand(1.6, 0.62, 0.5), 0, 0, 0));
   const tt = M.makeTurntable();
   turntable = { kind: 'turntable', key: 'turntable', group: tt.group, parts: tt, record: null, needle: false, on: false, playing: false };
-  at(tt.group, 1.6, 0.62, 3.2, Math.PI);
+  put(tt.group, 0.1, 0.62, 0.02);
   registerItem(turntable);
-  for (const x of [0.6, 2.8]) { const sp = M.makeSpeaker(); sp.scale.setScalar(2.2); addStatic(at(sp, x, 0, 3.2, Math.PI)); }
-  nowPlayingSpot = { pos: new THREE.Vector3(2.12, 0.62, 3.37), rotY: Math.PI };
-  const stand = M.box(0.32, 0.015, 0.06, M.mat(0x222222), 0, 0, 0); at(stand, 2.12, 0.627, 3.33, 0); scene.add(stand);
+  for (const x of [-1.1, 1.1]) { const sp = M.makeSpeaker(); sp.scale.setScalar(2.2); addStatic(put(sp, x, 0, 0.02)); }
+  nowPlayingSpot = { pos: onCred(-0.42, 0.62, -0.15), rotY: credR };
+  scene.add(put(M.box(0.32, 0.015, 0.06, M.mat(0x222222), 0, 0, 0), -0.42, 0.627, -0.11));
   if (style) await buildRoomStyle(style);
 }
 // Package room style extras: decor models, posters and the fill-light tint.
@@ -184,7 +192,10 @@ async function buildRoomStyle(style) {
   const deg = THREE.MathUtils.degToRad;
   await HW.preloadDecor(style);
   for (const err of HW.PKG.errors.filter((e) => e.startsWith('rooms: '))) toast('Room style: ' + err.slice(7), true, 6000);
-  for (const d of style.decor || []) {
+  const name = (p) => String(p || '').split('/').pop().replace(/\.[^.]+$/, '');
+  for (const d0 of style.decor || []) {
+    const move = L.decor?.[name(d0.model)]; if (move === false) continue; // this floor plan leaves it out or stands it elsewhere
+    const d = move ? { ...d0, position: move.slice(0, 3), rotation: move[3] } : d0;
     const g = HW.instanceDecor(d); if (!g) continue;
     const root = g.children[0];
     const s0 = new THREE.Box3().setFromObject(g).getSize(new THREE.Vector3());
@@ -202,7 +213,8 @@ async function buildRoomStyle(style) {
     }
     if (d.surface) addStatic(g); else scene.add(g);
   }
-  for (const p of style.posters || []) {
+  for (const p0 of style.posters || []) {
+    const move = L.decorPosters?.[name(p0.image)], p = move ? { ...p0, position: move.slice(0, 3), rotation: move[3] } : p0;
     const t = await loadTex(p._url); if (!t) { toast(`Room style: couldn't load ${p.image}`, true, 6000); continue; }
     const h = p.height || 0.7, w = p.width || h * (t.image ? t.image.width / t.image.height : 400 / 560);
     const [x = 0, y = 1.6, z = 0] = p.position || [];
@@ -247,8 +259,23 @@ function createTV(model, key) {
   tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
   m.group.add(tv.light); tv.light.userData.tvGlow = true; tv.light.visible = !lite;
   tv.jacks = HW.addJacks(tv, model); tv.inputs = tv.jacks.map(() => null);
+  tv.scale = 1; tv.baseSize = new THREE.Box3().setFromObject(m.group).getSize(new THREE.Vector3());
   tvs.push(tv);
   return registerItem(tv);
+}
+// Any TV can be made bigger or smaller (in VR: hold it and push the right stick up/down), up to what fits in the room.
+const TV_MIN = 0.4, TV_MAX = 6;
+function tvMaxScale(tv, floorY = 0) {
+  const r = room, b = tv.baseSize;
+  return Math.max(TV_MIN, Math.min(TV_MAX, (r.H - 0.08 - floorY) / b.y, (Math.min(r.W, r.D) - 0.3) / b.x)); // the 8 cm leaves room for a modem on top
+}
+function setTVScale(tv, s, floorY = 0) {
+  s = Math.max(TV_MIN, Math.min(tvMaxScale(tv, floorY), +s || 1));
+  tv.scale = s; tv.group.scale.setScalar(s);
+  for (const c of tv.group.children) if (c.userData.item?.kind === 'modem') c.scale.setScalar(1 / s); // what rides on it keeps its own size
+  tv.inputs.forEach((con) => con?.plugItem?.group.scale.setScalar(1 / s));
+  tv.group.updateMatrixWorld(true);
+  return s;
 }
 function filterFor(tv) {
   const f = tv.filter && tv.filter !== 'default' ? tv.filter : settings.tvFilter;
@@ -428,7 +455,7 @@ function plugIn(con, tv, input) {
   if (tv.inputs[input]) unplug(tv.inputs[input]);
   tv.inputs[input] = con; con.plug = { tv, input }; con.linkedTV = tv;
   const p = con.plugItem.group;
-  tv.jacks[input].add(p); p.position.set(0.02, 0, 0); p.rotation.set(0, Math.PI / 2, 0);
+  tv.jacks[input].add(p); p.position.set(0.02, 0, 0); p.rotation.set(0, Math.PI / 2, 0); p.scale.setScalar(1 / (tv.scale || 1));
   con.plugItem.held = false; if (held === con.plugItem) held = null;
   if (con.on && !sit) setTVSource(tv, 'av:' + input);
   rebuildTargets(); markDirty();
@@ -438,7 +465,7 @@ function unplug(con, keepPlug) {
   if (!con.plug) return;
   const { tv, input } = con.plug;
   if (tv.inputs[input] === con) tv.inputs[input] = null;
-  con.plug = null; con.linkedTV = null;
+  con.plug = null; con.linkedTV = null; con.plugItem.group.scale.setScalar(1);
   if (!keepPlug) dropPlug(con);
   markDirty();
 }
@@ -1358,7 +1385,7 @@ function enterSit(tv, kind) {
   const center = scr.getWorldPosition(new THREE.Vector3());
   const nrm = new THREE.Vector3(0, 0, 1).applyQuaternion(scr.getWorldQuaternion(new THREE.Quaternion()));
   const fov = THREE.MathUtils.degToRad(camera.fov);
-  const h = Math.max(tv.m.sh, tv.m.sw / camera.aspect);
+  const h = Math.max(tv.m.sh, tv.m.sw / camera.aspect) * (tv.scale || 1);
   const dist = (h / 2) / Math.tan(fov / 2) * 1.18;
   const to = center.clone().addScaledVector(nrm, dist);
   const look = new THREE.Matrix4().lookAt(to, center, new THREE.Vector3(0, 1, 0));
@@ -1485,7 +1512,7 @@ function serialize() {
     else if (it === held && !sit && !(it.kind === 'cart' && it.home)) { o.pos = [+camera.position.x.toFixed(4), +groundAt(camera.position).toFixed(4), +camera.position.z.toFixed(4)]; o.rotY = 0; } // in hand: drop it where you stand (shelved carts just go back to their shelf)
     if (it.kind === 'modem' && !o.pos && g.parent?.userData.item?.kind === 'tv') { o.pos = g.getWorldPosition(new THREE.Vector3()).toArray().map((n) => +n.toFixed(4)); o.rotY = 0; } // on a TV that's being carried
     if (it.kind === 'cart' && it.offShelf && !it.home && !g.visible && !it.inConsole) continue; // didn't fit on the shelves and never taken out
-    if (it.kind === 'tv') { const s = it.source === SOURCE_OFF ? it.resume || SOURCE_OFF : it.source; o.model = it.model; o.source = s; o.filter = it.filter; o.sourceName = s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null; }
+    if (it.kind === 'tv') { const s = it.source === SOURCE_OFF ? it.resume || SOURCE_OFF : it.source; o.model = it.model; if (it.scale !== 1) o.scale = +it.scale.toFixed(3); o.source = s; o.filter = it.filter; o.sourceName = s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null; }
     if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; }
     if (it.kind === 'plug' && it.console.plug) continue;
     if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = it.hasRecord; }
@@ -1496,41 +1523,41 @@ function serialize() {
   }
   return out;
 }
+// Every room keeps its own arrangement: the classic one under the original name, each era under its id.
+const roomId = () => activeRoomStyle()?.id || '';
+const localKey = () => 'retroden.room' + (roomId() ? ':' + roomId() : '');
+const stateUrl = () => '/api/state' + (roomId() ? '?room=' + encodeURIComponent(roomId()) : '');
+const helperRooms = () => helper.ok && (!roomId() || (helper.status?.features || []).includes('rooms')); // an older helper only knows one room
 async function save() {
   dirty = false;
   const s = serialize();
-  localStorage.setItem('retroden.room', JSON.stringify(s));
-  if (helper.ok) helper.post('/api/state', s).then((r) => { if (!r?.ok) markDirty(); }, markDirty); // retry next tick
+  localStorage.setItem(localKey(), JSON.stringify(s));
+  if (helperRooms()) helper.post(stateUrl(), s).then((r) => { if (!r?.ok) markDirty(); }, markDirty); // retry next tick
 }
 setInterval(() => { if (dirty) save(); }, 4000);
 addEventListener('beforeunload', () => {
   if (!dirty) return;
   const s = JSON.stringify(serialize());
-  localStorage.setItem('retroden.room', s);
-  if (helper.mac && navigator.sendBeacon) navigator.sendBeacon(helper.base + '/api/state', new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
+  localStorage.setItem(localKey(), s);
+  if (helper.mac && helperRooms() && navigator.sendBeacon) navigator.sendBeacon(helper.base + stateUrl(), new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
 });
 
 async function loadState() { // newest of the helper's copy and this browser's
-  const h = helper.ok ? await helper.get('/api/state').catch(() => null) : null;
-  let l = null; try { l = JSON.parse(localStorage.getItem('retroden.room') || 'null'); } catch {}
+  const h = helperRooms() ? await helper.get(stateUrl()).catch(() => null) : null;
+  let l = null; try { l = JSON.parse(localStorage.getItem(localKey()) || 'null'); } catch {}
   const ok = (x) => x && Array.isArray(x.items);
   if (ok(h) && ok(l)) return (l.savedAt || 0) > (h.savedAt || 0) ? l : h;
   return ok(h) ? h : ok(l) ? l : null;
 }
 
 // ============================================================ default layout
-const DEFAULT_TVS = [
-  ['wood83', -1.35, 0.5, -3.2, 0], ['black94', -0.2, 0.5, -3.18, 0], ['panel16', 1.15, 0.5, -3.3, 0],
-  ['console58', -3.62, 0, -1.4, Math.PI / 2], ['portable74', -3.5, 0.55, 0.25, Math.PI / 2], ['silver03', -3.156, 0.6, 2.956, Math.PI * 0.75],
-];
-const CONSOLE_SPOTS = [[-1.35, 0.5, -2.78, 0], [-0.2, 0.5, -2.75, 0], [1.15, 0.5, -2.85, 0], [-3.32, 0, -0.85, Math.PI / 2], [-3.42, 0.55, 0.58, Math.PI / 2], [-2.859, 0.6, 2.659, Math.PI * 0.75]];
-
 async function buildWorld() {
   scene.updateMatrixWorld(true); // furniture positions, for placing controllers and plugs
   const state = await loadState();
   const saved = new Map((state?.items || []).map((o) => [o.key, o]));
 
-  DEFAULT_TVS.forEach(([model, x, y, z, r], i) => { const tv = createTV(model, `tv:${model}:default`); at(tv.group, x, y, z, r); });
+  const CONSOLE_SPOTS = L.consoles.map(([x, y, z, r]) => [x, y, z, rad(r)]);
+  L.tvs.forEach(([model, x, y, z, r]) => { const tv = createTV(model, `tv:${model}:default`); at(tv.group, x, y, z, rad(r)); });
 
   // library -> carts
   for (const s of library.systems) {
@@ -1551,7 +1578,7 @@ async function buildWorld() {
   const sysOrder = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
   if (!sysOrder.length) sysOrder.push('nes', 'snes', 'genesis');
   const extraSpots = [];
-  for (let i = 0; i < 10; i++) extraSpots.push([-1.6 + (i % 5) * 0.4, 0.42, 0.45 + Math.floor(i / 5) * 0.2, 0]);
+  for (let i = 0; i < 10; i++) extraSpots.push([L.coffee[0] - 0.8 + (i % 5) * 0.4 - (L === layoutFor(null) ? 0.8 : 0), 0.42, L.coffee[1] - 0.1 + Math.floor(i / 5) * 0.2, 0]);
   const kindOf = (s) => HW.HARDWARE[s]?.kind || 'console';
   let ci = 0, hi = 0, oi = 0, ai = 0;
   const takenPos = (state?.items || []).filter((o) => o.kind === 'console' && o.pos).map((o) => o.pos);
@@ -1559,7 +1586,7 @@ async function buildWorld() {
     const kind = kindOf(system), fresh = !saved.has(`console:${system}:default`);
     // a new console skips spots saved consoles occupy; if every spot is taken it still gets the first one it skipped
     const pick = (next) => { let s, first; do { s = next(); first = first || s; } while (s && fresh && takenPos.some((p) => Math.hypot(p[0] - s[0], p[2] - s[2]) < 0.4)); return s || first; };
-    const spot = kind === 'handheld' ? pick(() => (hi < 5 ? extraSpots[hi++] : extraSpots[5 + oi++])) : kind === 'cabinet' ? [2.9 - ai * 0.85, 0, -2.95, 0] : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + oi++]));
+    const spot = kind === 'handheld' ? pick(() => (hi < 5 ? extraSpots[hi++] : extraSpots[5 + oi++])) : kind === 'cabinet' ? (([x, z, r]) => [x, 0, z, rad(r)])(L.cabinets[ai % L.cabinets.length]) : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + oi++]));
     if (kind === 'cabinet') ai++;
     if (!spot) continue;
     const con = createConsole(system, `console:${system}:default`);
@@ -1580,6 +1607,7 @@ async function buildWorld() {
         else if (o.kind === 'modem') it = createModem(o.key);
         else continue;
       }
+      if (it.kind === 'tv' && o.scale) setTVScale(it, o.scale);
       if (o.pos) {
         it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0); it.group.visible = true;
         const [px, py, pz] = o.pos;
@@ -1835,7 +1863,7 @@ function renderSpawn() {
   $('#spawn-list').querySelectorAll('[data-tv]').forEach((b) => b.onclick = () => { const tv = createTV(b.dataset.tv); setTVSource(tv, channels.length ? 'ch:0' : SOURCE_AV, { force: true }); hold(tv); toggleMenu(false); toast('Click a floor or table to place the TV.'); });
   $('#spawn-list').querySelector('[data-modem]').onclick = () => { const m = createModem(); hold(m); toggleMenu(false); toast('Click the top of a TV to set the modem on it, then click the modem to dial up.'); };
   $('#spawn-list').querySelectorAll('[data-con]').forEach((b) => b.onclick = () => { const c = createConsole(b.dataset.con); hold(c); toggleMenu(false); toast('Place it near a TV: its AV cable plugs into the nearest free input. Grab the plug to move it.'); });
-  $('#reset-room').onclick = async () => { if (!confirm('Reset every object to its default position?')) return; localStorage.removeItem('retroden.room'); if (helper.ok) await helper.post('/api/state', {}); location.reload(); };
+  $('#reset-room').onclick = async () => { if (!confirm('Reset every object to its default position?')) return; dirty = false; localStorage.removeItem(localKey()); if (helperRooms()) await helper.post(stateUrl(), {}); location.reload(); };
 }
 
 // --- records menu
@@ -2068,7 +2096,7 @@ const xr = setupXR({
   api: {
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     isParked: (it) => shelf.isParked(it),
-    pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith,
+    pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith, setTVScale,
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
     hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
@@ -2258,5 +2286,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

@@ -44,7 +44,7 @@ export const HARDWARE = {
   psp:       { kind: 'handheld', size: [0.17, 0.074, 0.023], color: 0x18181a, accent: 0x777777, slot: 'top', screen: [0.096, 0.054] },
 };
 // AV inputs per TV model (package can change these)
-export const TV_INPUTS = { console58: 1, portable74: 1, wood83: 2, black94: 2, silver03: 3, panel16: 3 };
+export const TV_INPUTS = { console58: 1, portable74: 1, wood83: 2, black94: 2, silver03: 3, panel16: 3, grand75: 5, proj87: 5, giant96: 5 };
 
 // ---------------------------------------------------------------- packages
 // A package is a folder (or .zip) with package.json + model files. See PACKAGES.md.
@@ -108,7 +108,7 @@ async function resolveRoom(src, key, r) {
   const arr = (v) => (Array.isArray(v) ? v : []);
   const nums = (v, n) => (Array.isArray(v) && v.length >= n && v.slice(0, n).every(Number.isFinite) ? v.slice(0, n) : undefined);
   const num = (v) => (Number.isFinite(v) ? v : undefined);
-  const out = { id: `${src.id}:${key}`, name: typeof r.name === 'string' ? r.name : key, hide: arr(r.hide).filter((h) => typeof h === 'string'), decor: [], posters: [] };
+  const out = { id: `${src.id}:${key}`, name: typeof r.name === 'string' ? r.name : key, layout: typeof r.layout === 'string' ? r.layout : undefined, hide: arr(r.hide).filter((h) => typeof h === 'string'), decor: [], posters: [] };
   if (r.light && typeof r.light === 'object') out.light = { color: typeof r.light.color === 'string' ? r.light.color : undefined, intensity: num(r.light.intensity) };
   for (const k of ['floor', 'wall', 'wainscot', 'ceiling', 'baseboard', 'rug']) {
     const v = r[k];

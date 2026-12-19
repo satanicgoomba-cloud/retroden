@@ -147,7 +147,7 @@ export const TV_FILTERS = {
   soft: { name: 'Clean CRT (no scanlines)', curve: 1, scan: 0, mask: 0, bleed: 0.3, blur: 0, noise: 0, bright: 1.1 },
   clean: { name: 'Clean / LCD (no effects)', curve: 0, scan: 0, mask: 0, bleed: 0, blur: 0, noise: 0, bright: 1.0 },
 };
-export const AUTO_FILTER = { console58: 'composite', portable74: 'composite', wood83: 'crt', black94: 'crt', silver03: 'pvm', panel16: 'clean' };
+export const AUTO_FILTER = { console58: 'composite', portable74: 'composite', wood83: 'crt', black94: 'crt', silver03: 'pvm', panel16: 'clean', grand75: 'composite', proj87: 'crt', giant96: 'crt' };
 export function applyFilter(screen, filterId) {
   const f = TV_FILTERS[filterId] || TV_FILTERS.crt;
   const u = screen.material.uniforms;
@@ -201,6 +201,10 @@ export const TV_MODELS = {
   black94: { name: '1994 Black Trinitube', crt: true },
   silver03: { name: '2003 Flat-Face CRT', crt: true },
   panel16: { name: '2016 Flat Panel', crt: false },
+  // the big ones: one per era room
+  grand75: { name: '1975 Grand Wood Console', crt: true },
+  proj87: { name: '1987 Projection Big Screen', crt: true },
+  giant96: { name: '1996 Giant Box TV', crt: true },
 };
 
 export function makeTV(model) {
@@ -267,6 +271,52 @@ export function makeTV(model) {
     glass(sw, sh, 0, g, 0.268).position.set(-0.06, 0.34, 0.268);
     box(0.1, 0.4, 0.005, mat(0xffffff, { map: grille('#8a8e94', '#3a3c40') }), 0.33, 0.34, 0.262, g);
     box(0.012, 0.006, 0.004, mat(0x30ff60, { emissive: 0x30ff60, emissiveIntensity: 2 }), 0.33, 0.07, 0.263, g).name = 'led';
+  } else if (model === 'grand75') { // furniture: a sideboard-sized walnut console with a speaker cloth on each side
+    const wood = mat(0xffffff, { map: woodTex('#6b3f1d', '#2f1a0a', 'grand75'), roughness: 0.42 }), brass = metal(0xc9a24a), cl = mat(0xffffff, { map: cloth('#8a6a3c'), roughness: 1 });
+    for (const x of [-0.88, 0.88]) for (const z of [-0.2, 0.2]) cyl(0.03, 0.02, 0.1, wood, x, 0.05, z, g, 12);
+    rbox(1.96, 0.88, 0.56, 0.02, wood, 0, 0.54, 0, g); box(2.0, 0.03, 0.6, wood, 0, 0.985, 0, g);
+    sw = 0.98; sh = 0.735;
+    rbox(1.14, 0.84, 0.04, 0.05, plastic(0x1a1512, 0.4), 0, 0.55, 0.27, g);
+    scr = add(screenMesh(sw, sh, true, 0.04, { warm: 0.35 })); scr.position.set(0, 0.55, 0.293);
+    glass(sw, sh, 0.04, g, 0.293).position.set(0, 0.55, 0.293);
+    for (const s of [-1, 1]) {
+      box(0.32, 0.5, 0.012, cl, s * 0.78, 0.42, 0.282, g);
+      for (const y of [0.17, 0.67]) box(0.34, 0.012, 0.018, brass, s * 0.78, y, 0.285, g);
+      for (let i = 0; i < 5; i++) box(0.012, 0.5, 0.016, wood, s * 0.78 - 0.13 + i * 0.065, 0.42, 0.288, g);
+    }
+    knob(g, 0.7, 0.8, 0.3, 0.042, 0x2a1c10); knob(g, 0.86, 0.8, 0.3, 0.042, 0x2a1c10);
+    for (let i = 0; i < 4; i++) knob(g, -0.89 + i * 0.075, 0.8, 0.295, 0.018, 0xc9a24a);
+  } else if (model === 'proj87') { // rear-projection set: tall black cabinet on casters, smoked speaker base
+    const black = plastic(0x121214, 0.28), trim = metal(0x8a8d92, 0.35);
+    for (const x of [-0.65, 0.65]) for (const z of [-0.2, 0.2]) cyl(0.03, 0.03, 0.05, plastic(0x050505), x, 0.025, z, g, 12).rotation.z = Math.PI / 2;
+    rbox(1.5, 1.45, 0.56, 0.02, black, 0, 0.775, -0.03, g);
+    rbox(1.5, 1.07, 0.06, 0.02, plastic(0x1b1b1e, 0.25), 0, 0.965, 0.25, g);
+    sw = 1.32; sh = 0.99;
+    scr = add(screenMesh(sw, sh, true, 0.0, { res: [400, 300] })); scr.position.set(0, 0.97, 0.284);
+    glass(sw, sh, 0, g, 0.284).position.set(0, 0.97, 0.284);
+    box(1.4, 0.3, 0.01, mat(0xffffff, { map: grille('#1c1c20', '#060606') }), 0, 0.25, 0.255, g);
+    box(1.5, 0.012, 0.02, trim, 0, 0.425, 0.262, g); box(1.5, 0.012, 0.02, trim, 0, 0.09, 0.262, g);
+    for (let i = 0; i < 6; i++) box(0.035, 0.014, 0.008, trim, 0.4 + i * 0.05, 0.395, 0.284, g);
+    box(0.014, 0.008, 0.004, mat(0xff2020, { emissive: 0xff1010, emissiveIntensity: 2 }), -0.66, 0.395, 0.284, g).name = 'led';
+  } else if (model === 'giant96') { // the two-friends-and-a-van box TV: charcoal, deep tapered back, front flap with game inputs
+    const body = plastic(0x232327, 0.5), face = plastic(0x2c2c31, 0.38), dark = plastic(0x0e0e10, 0.5);
+    box(1.5, 0.22, 0.72, dark, 0, 0.11, -0.02, g); // matching base
+    box(1.44, 0.015, 0.01, metal(0x77787d), 0, 0.19, 0.345, g);
+    rbox(1.56, 1.14, 0.2, 0.05, face, 0, 0.8, 0.3, g);
+    rbox(1.46, 1.06, 0.3, 0.06, body, 0, 0.8, 0.09, g);
+    rbox(1.16, 0.84, 0.3, 0.08, body, 0, 0.78, -0.17, g); // tube housing
+    rbox(0.72, 0.56, 0.16, 0.06, body, 0, 0.76, -0.36, g);
+    for (let i = 0; i < 9; i++) box(1.0, 0.012, 0.012, dark, 0, 1.06 - i * 0.03, -0.318, g); // vents
+    sw = 1.2; sh = 0.9;
+    rbox(1.28, 0.97, 0.02, 0.05, dark, 0, 0.855, 0.395, g);
+    scr = add(screenMesh(sw, sh, true, 0.045, {})); scr.position.set(0, 0.855, 0.407);
+    glass(sw, sh, 0.045, g, 0.407).position.set(0, 0.855, 0.407);
+    for (const s of [-1, 1]) box(0.09, 0.86, 0.006, mat(0xffffff, { map: grille('#2c2c31', '#0c0c0e') }), s * 0.705, 0.855, 0.402, g); // side speakers
+    box(0.42, 0.06, 0.006, dark, 0, 0.3, 0.402, g); // flap
+    for (const [i, c] of [0xe8c020, 0xe8e8e8, 0xc02020].entries()) cyl(0.011, 0.011, 0.012, plastic(c), -0.14 + i * 0.045, 0.3, 0.408, g, 12).rotation.x = Math.PI / 2;
+    for (let i = 0; i < 5; i++) box(0.032, 0.014, 0.01, face, 0.3 + i * 0.045, 0.3, 0.404, g);
+    box(0.016, 0.008, 0.006, mat(0xff2020, { emissive: 0xff1010, emissiveIntensity: 2 }), 0.62, 0.3, 0.404, g).name = 'led';
+    const k = 1.25; sw *= k; sh *= k; for (const c of g.children) { c.position.multiplyScalar(k); c.scale.multiplyScalar(k); } // properly giant: a 75-inch box
   } else { // panel16
     const black = plastic(0x0b0b0c, 0.3);
     box(0.32, 0.02, 0.22, metal(0x333336), 0, 0.01, 0, g);
@@ -716,10 +766,11 @@ export function makeRoom(custom = {}, style = null) {
     c.fillStyle = '#0b0b18'; for (let i = 0; i < 14; i++) { const bw = 20 + r() * 40, bh = 40 + r() * 140; const x = i * 38; c.fillRect(x, h - bh, bw, bh); c.fillStyle = '#ffd36a'; for (let k = 0; k < 8; k++) if (r() > 0.6) c.fillRect(x + 4 + r() * (bw - 8), h - bh + 6 + r() * (bh - 12), 3, 4); c.fillStyle = '#0b0b18'; }
   }, 'sky');
   const win = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.1), mat(0xffffff, { map: sky, emissive: 0xffffff, emissiveMap: sky, emissiveIntensity: 0.6 }));
-  win.position.set(-1.6, 1.6, D / 2 - 0.01); win.rotation.y = Math.PI; g.add(win);
+  const wg = new THREE.Group(); g.add(wg); if (S.window === 'north') wg.rotation.y = Math.PI;
+  win.position.set(-1.6, 1.6, D / 2 - 0.01); win.rotation.y = Math.PI; wg.add(win);
   const fr = plastic(0xf2efe8, 0.6);
-  for (const [w, h, x, y] of [[1.7, 0.05, 0, 0.575], [1.7, 0.05, 0, -0.575], [0.05, 1.2, 0.825, 0], [0.05, 1.2, -0.825, 0], [0.03, 1.1, 0, 0], [1.6, 0.03, 0, 0]]) box(w, h, 0.04, fr, -1.6 - x, 1.6 + y, D / 2 - 0.02, g);
-  box(1.8, 0.04, 0.15, fr, -1.6, 1.0, D / 2 - 0.07, g);
+  for (const [w, h, x, y] of [[1.7, 0.05, 0, 0.575], [1.7, 0.05, 0, -0.575], [0.05, 1.2, 0.825, 0], [0.05, 1.2, -0.825, 0], [0.03, 1.1, 0, 0], [1.6, 0.03, 0, 0]]) box(w, h, 0.04, fr, -1.6 - x, 1.6 + y, D / 2 - 0.02, wg);
+  box(1.8, 0.04, 0.15, fr, -1.6, 1.0, D / 2 - 0.07, wg);
   // rug (style: false = none, or { texture, size, position, round } replaces it; hide 'rug' drops only the built-in one)
   const R = S.rug && typeof S.rug === 'object' ? S.rug : null;
   if (S.rug !== false && (R || !S.hide?.includes('rug'))) {

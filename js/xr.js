@@ -1,6 +1,6 @@
 // RetroDen VR mode (WebXR, Meta Quest Touch controllers), EmuVR-style:
 //  - left stick: smooth locomotion (head or left-hand direction), right stick: snap/smooth turn,
-//    right stick up/down: teleport arc, right stick click: seated mode (+0.5 m)
+//    right stick up/down: teleport arc (or, holding a TV: make it bigger/smaller), right stick click: seated mode (+0.5 m)
 //  - GRIP grabs (near: the hand touching an item; far: the hand's ray pulls it into the hand),
 //    releasing drops it straight down onto whatever is below; carts/discs released at a console's
 //    slot are inserted, the AV plug released at a TV is plugged in, records go onto the turntable
@@ -14,6 +14,7 @@ const UP = new THREE.Vector3(0, 1, 0);
 const BTN = { trigger: 0, grip: 1, stick: 3, a: 4, b: 5 }; // xr-standard mapping (Touch: A/X = 4, B/Y = 5)
 const PAD = { B: 0, Y: 1, SELECT: 2, START: 3, UP: 4, DOWN: 5, LEFT: 6, RIGHT: 7, A: 8, X: 9, L: 10, R: 11 };
 const NEAR_GRAB = 0.07, TOUCH = 0.03, SLOT_RELEASE = 0.12, SLOT_PUSH = 0.05, MOVE_SPEED = 2.0, SMOOTH_TURN = 2.2;
+const SCALE_SPEED = 0.9; // resizing a held TV: full stick doubles it in about 0.8 s
 const SEAT_LIFT = 0.5;
 const GRAB_WORDS = /^(Pick up|Eject|Unplug|Take record off|Move )/;
 
@@ -178,7 +179,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       scene.attach(g);
       if (pending?.near) {
         const off = g.getWorldPosition(new THREE.Vector3()).sub(gp).applyAxisAngle(UP, -gy);
-        h.follow = { off, yaw: yawOfQuat(g.quaternion) - gy };
+        h.follow = { off, yaw: yawOfQuat(g.quaternion) - gy, near: true };
       } else {
         const s = new THREE.Box3().setFromObject(g).getSize(new THREE.Vector3());
         const cab = item.kind === 'console' && item.m.kind === 'cabinet';
@@ -205,6 +206,17 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const g = h.holding.group;
     g.position.copy(h.follow.off).applyAxisAngle(UP, gy).add(gp);
     g.rotation.set(0, gy + h.follow.yaw, 0);
+    if (h.holding.kind === 'tv' && g.position.y < 0) g.position.y = 0; // a big one rests on the floor instead of sinking into it
+  }
+  function scaleHeld(h, y, dt) { // right stick up/down while holding a TV
+    const tv = h.holding, was = tv.scale, now = api.setTVScale(tv, was * Math.exp(y * SCALE_SPEED * dt));
+    if (now === was) { if (!scaleStop) { scaleStop = true; pulse(h.src, 0.7, 50); } return; } // as big (or small) as it goes
+    scaleStop = false;
+    if (h.follow) {
+      if (h.follow.near) h.follow.off.multiplyScalar(now / was); // grows around the spot your hand is holding
+      else { h.follow.off.y *= now / was; h.follow.off.z = -Math.max(0.7, tv.baseSize.z * now + 0.45, tv.baseSize.y * now * 0.7); }
+    }
+    if (Math.floor(now * 10) !== Math.floor(was * 10)) pulse(h.src, 0.25, 12); // a tick every 10%
   }
   function centerOf(it, out = new THREE.Vector3()) {
     it.group.updateMatrixWorld(true);
@@ -290,7 +302,13 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       pos.z = Math.min(D - (b.max.z - pos.z), Math.max(-D - (b.min.z - pos.z), pos.z));
     }
     roomClamp(pos, 0.05);
+    // a TV hangs low in your hand, more so when it's big: look for the surface from higher up, so it lands on a stand and not inside it
+    if (item.kind === 'tv') pos.y += Math.min(0.6, item.baseSize.y * item.scale * 0.5);
     pos.y = groundBelow(pos, item);
+    if (item.kind === 'tv') { // on a table there's less height to grow into
+      const was = item.scale;
+      if (api.setTVScale(item, was, pos.y) < was - 0.005) api.toast('Made it a bit smaller so it fits under the ceiling. On the floor it can be bigger.');
+    }
     api.placeAt(item, pos, yaw);
   }
 
@@ -407,6 +425,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
 
   // ---------------------------------------------------------------- modes
   let sitState = null; // { sit, saved: { yaw, pos } }
+  let stickScaled = false, scaleStop = false; // the stick is still pushed from resizing a TV; the TV is at its size limit
   let snapArmed = true, chanArmed = true, bothGripT = 0, playGripSeen = false, wasPlaying = null, powerT = 0;
   function sitTeleport(s) {
     const scr = s.tv?.m?.screen; if (!scr) return;
@@ -415,7 +434,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const c = scr.getWorldPosition(new THREE.Vector3());
     const nrm = new THREE.Vector3(0, 0, 1).applyQuaternion(scr.getWorldQuaternion(new THREE.Quaternion())); nrm.y = 0; nrm.normalize();
     const cab = s.tv.kind === 'console';
-    const d = cab ? 0.55 : Math.min(2.2, Math.max(0.9, Math.max(s.tv.m.sw || 0.4, (s.tv.m.sh || 0.3) * 1.33) * 2.2));
+    const d = cab ? 0.55 : Math.min(2.2 * Math.max(1, s.tv.scale || 1), Math.max(0.9, Math.max(s.tv.m.sw || 0.4, (s.tv.m.sh || 0.3) * 1.33) * (s.tv.scale || 1) * 2.2)); // a TV you made bigger is watched from further back
     const to = c.clone().addScaledVector(nrm, d);
     placeHead(to.x, to.z, Math.atan2(nrm.x, nrm.z));
   }
@@ -620,8 +639,14 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       if (R && menuOpen) { if (arcHand) hideArc(); snapArmed = false; } // the menu owns the right stick (scrolling)
       else if (R) {
         const [x, y] = R.axes;
+        const tvHand = hands.find((h) => h.holding?.kind === 'tv');
+        if (Math.abs(y) < 0.25) stickScaled = false;
+        if (tvHand) {
+          if (arcHand) hideArc();
+          if (Math.abs(y) > 0.25 && Math.abs(y) > Math.abs(x)) { stickScaled = true; scaleHeld(tvHand, -Math.sign(y) * (Math.abs(y) - 0.25) / 0.75, dt); }
+        }
         // push the stick up/down to aim the arc; it stays up (sideways roll included) until the stick is back near centre
-        if (!arcHand && Math.abs(y) > 0.6 && Math.abs(y) > Math.abs(x)) arcHand = R;
+        if (!arcHand && !tvHand && !stickScaled && Math.abs(y) > 0.6 && Math.abs(y) > Math.abs(x)) arcHand = R;
         if (arcHand && Math.hypot(x, y) >= 0.3) updateArc(R);
         else if (arcHand) { // stick released: go
           if (arcHit) { placeHead(arcHit.x, arcHit.z); pulse(R.src, 0.3, 20); }
@@ -714,6 +739,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const it = h.holding, A = api.actionsFor(h.target), lines = [A.title || nameOf(it)];
       const rc = receiverFor(it, SLOT_RELEASE);
       const acts = [];
+      if (it.kind === 'tv' && !sitState) acts.push(`Right stick ↑/↓: size ${Math.round(it.scale * 100)}%`);
       if (rc) acts.push('Let go: ' + rc.label);
       if (A.click && A.click[0] !== 'Place' && A.click[1]) acts.push('Trigger: ' + A.click[0]);
       if (A.e?.[1] && !sitState) acts.push('A: ' + A.e[0]);
@@ -806,7 +832,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (!modelFactory) import('three/addons/webxr/XRControllerModelFactory.js').then((m) => { modelFactory = new m.XRControllerModelFactory(); for (const h of hands) if (h.src?.gamepad && !h.model) addModel(h, true); }).catch(() => {});
     const m = await ensureMenu();
     libStatus();
-    m?.toast('Grip grabs · trigger presses · left stick moves · right stick turns / teleports · Y (hold) or left stick click: menu');
+    m?.toast('Grip grabs · trigger presses · left stick moves · right stick turns / teleports / resizes a TV you hold · Y (hold) or left stick click: menu');
     // held from the desktop: into the right hand
     const held = api.getHeld();
     if (held) { scene.attach(held.group); activeHand = handBy('right') || hands[0]; pending = { hand: activeHand, near: false, world: null }; try { attach(held); } finally { pending = null; } }

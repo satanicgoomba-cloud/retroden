@@ -12,11 +12,13 @@ const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 const { createWeb } = require('./web.js');
 
-const VERSION = '1.5.2';
+const VERSION = '1.6.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
 const ROOM_FILE = path.join(STATE_DIR, 'room.json');
+// each era room has its own arrangement; the name is hashed so it can never point outside this folder
+const roomFile = (u) => { const r = (u.searchParams.get('room') || '').slice(0, 200); return r ? path.join(STATE_DIR, 'rooms', require('crypto').createHash('sha1').update(r).digest('hex') + '.json') : ROOM_FILE; };
 const REPO_DIR = path.resolve(__dirname, '..');
 
 const VIDEO_EXT = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', 'ogv', '3gp']);
@@ -481,7 +483,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
@@ -507,8 +509,8 @@ async function handle(req, res, wifi) {
         return send(res, 200, { ok: true });
       }
       case '/api/state':
-        if (req.method === 'POST') { await fsp.writeFile(ROOM_FILE, JSON.stringify(await readBody(req))); return send(res, 200, { ok: true }); }
-        try { return send(res, 200, JSON.parse(await fsp.readFile(ROOM_FILE, 'utf8'))); } catch { return send(res, 200, {}); }
+        if (req.method === 'POST') { const body = await readBody(req); await fsp.mkdir(path.dirname(roomFile(u)), { recursive: true }); await fsp.writeFile(roomFile(u), JSON.stringify(body)); return send(res, 200, { ok: true }); }
+        try { return send(res, 200, JSON.parse(await fsp.readFile(roomFile(u), 'utf8'))); } catch { return send(res, 200, {}); }
       case '/file': return await serveFile(req, res, u);
       case '/web/host': // the hidden Chrome's capture page; only that Chrome loads it
         if (wifi) return send(res, 404, { error: 'not found' });

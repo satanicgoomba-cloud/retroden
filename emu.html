@@ -20,12 +20,34 @@
   const arm = () => { if (armed) return; armed = true; realRAF((ts) => { armed = false; if (!manual()) run(ts); }); };
   window.requestAnimationFrame = (f) => { waiting.set(++rafId, f); if (!manual()) arm(); return rafId; };
   window.cancelAnimationFrame = (id) => { waiting.delete(id); };
-  window.__tick = () => run(performance.now());
+  window.__tick = () => { sizes(); run(performance.now()); };
   window.__rearm = () => { if (!manual() && waiting.size) arm(); };
   // the page can count as hidden while the headset shows the room: keep the core running
   const vis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState'), hid = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
   Object.defineProperty(document, 'visibilityState', { get: () => (manual() ? 'visible' : vis.get.call(document)) });
   Object.defineProperty(document, 'hidden', { get: () => (manual() ? false : hid.get.call(document)) });
+  // A core learns its picture size from a ResizeObserver, and the headset pauses those too (the page isn't laid out
+  // while VR is showing): without this it draws at a wrong size. In VR we report the size ourselves.
+  const RealRO = window.ResizeObserver, watched = new Set();
+  window.ResizeObserver = class {
+    constructor(f) { this.f = f; this.on = new Map(); this.real = new RealRO((e) => { if (!manual()) f(e, this); }); watched.add(this); }
+    observe(el, o) { this.on.set(el, ''); this.real.observe(el, o); }
+    unobserve(el) { this.on.delete(el); this.real.unobserve(el); }
+    disconnect() { this.on.clear(); this.real.disconnect(); watched.delete(this); }
+    check() {
+      const out = [];
+      for (const [el, was] of this.on) {
+        const r = el.getBoundingClientRect(), full = el.tagName === 'CANVAS';
+        const width = Math.round(r.width) || (full ? 640 : 0), height = Math.round(r.height) || (full ? 480 : 0), key = width + 'x' + height;
+        if (key === was) continue;
+        this.on.set(el, key); const size = [{ inlineSize: width, blockSize: height }];
+        out.push({ target: el, contentRect: { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height }, contentBoxSize: size, borderBoxSize: size, devicePixelContentBoxSize: size });
+      }
+      if (out.length) this.f(out, this);
+    }
+  };
+  let ticks = 0;
+  const sizes = () => { if (ticks++ % 20 === 0) for (const o of [...watched]) { try { o.check(); } catch (e) { console.warn(e); } } };
   // keep the last picture readable, so the room can copy it onto the TV at any moment
   const getCtx = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type, o) { return getCtx.call(this, type, /^webgl/.test(type) ? { ...o, preserveDrawingBuffer: true } : o); };
