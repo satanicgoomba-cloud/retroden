@@ -753,7 +753,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
       if (lines) hint = [{ lines, h }];
     } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
-    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start', 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
+    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
       for (const h of [R, L]) {

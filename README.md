@@ -54,3 +54,8 @@ mp4/m4v/mov/webm play directly. mkv/avi/wmv/ts etc. are remuxed or transcoded on
 
 ## Light guns
 Games that used a light gun are found by name (`js/lightgun.js`). Start one from the **Light gun** filter in the Games menu, or in the built-in **Light gun gallery** room: the controller becomes the gun, and you aim at the TV and pull the trigger (mouse and click on a computer).
+
+Wii light gun games run in Dolphin on the Mac (`helper/wii.js`) and are streamed to the TV in the room; nothing has to be allowed in macOS. Needs Dolphin and ffmpeg. Settings and saves are kept in `~/.retroden/wii`, apart from your own Dolphin.
+
+## Bluetooth controllers
+Pair a controller with the headset (or computer) and press a button. The first one is player 1, the next player 2. In light gun games the stick aims, the right trigger shoots and the left trigger points away (reload). Hold Select + Start to stand up.

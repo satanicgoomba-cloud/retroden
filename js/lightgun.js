@@ -10,10 +10,10 @@ const GAMES = {
   nes: ['zapper', /^(adventures of bayou billy|baby boomer|barker bill|chiller|day dreamin davey|duck hunt|freedom force|gotcha|gumshoe|hogan s alley|laser invasion|lone ranger|mechanized attack|operation wolf|shooting range|super mario bros duck hunt|super mario bros world class|to the earth|track field ii|wild gunman)\b/],
   snes: ['scope', /^(battle ?clash|bazooka blitzkrieg|hunt for red october|lamborghini american challenge|metal combat|operation thunderbolt|super scope|t2 the arcade game|tin star|x zone|yoshi s safari)\b/],
   genesis: ['menacer', /^(body count|menacer|t2 the arcade game)\b/],
-  wii: ['', /^(house of the dead|ghost squad|link s crossbow|resident evil the (umbrella|darkside)|dead space extraction|gunblade|big buck|wild west guns|target terror|attack of the movies|nerf n strike)\b/],
+  wii: ['wii', /^(house of the dead|ghost squad|link s crossbow|resident evil the (umbrella|darkside)|dead space extraction|gunblade|big buck|wild west guns|target terror|attack of the movies|nerf n strike)\b/],
 };
 const plain = (name) => name.toLowerCase().replace(/\s*[([].*$/, '').replace(/^the /, '').replace(/, the$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
-/** null, or { gun, core, pad }: gun '' means it's a light gun game that only runs in the Mac's own emulator. */
+/** null, or { gun, core, pad }. Gun 'wii': the Mac runs it in Dolphin and streams it (js/dolphin.js). */
 export function gunFor(system, name) {
   const g = GAMES[system]; if (!g || /\(joypad\)|\bbios\b/i.test(name)) return null;
   const n = plain(name), pad = !!g[2]?.test(n);

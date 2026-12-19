@@ -84,7 +84,7 @@ export class EmuInstance {
     this.texture.needsUpdate = true;
   }
   send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
-  input(index, value) { this.send({ type: 'input', index, value }); }
+  input(index, value, player = 0) { this.send({ type: 'input', index, value, player }); }
   /** Light gun: aim at x, y of the picture (0…1 from the top left), trigger pulled or not. */
   aim(x, y, pull) { this.send({ type: 'gun', x, y, pull: !!pull }); }
   reset() { this.send({ type: 'reset' }); }

@@ -4,6 +4,8 @@ import * as M from './models.js';
 import * as HW from './hardware.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
+import { DolphinInstance } from './dolphin.js';
+import { createGamepads } from './gamepads.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
 import { setupXR } from './xr.js';
@@ -621,6 +623,30 @@ function updateTV(tv, now, camPos) {
 
 // ============================================================ light guns (js/lightgun.js)
 // Aim at a TV that shows a running light gun game and pull the trigger. Sitting down to one puts the gun in your hand.
+const pads = createGamepads({
+  remote: (emu) => xr.on || emu instanceof DolphinInstance,
+  target() { // the game you're playing, or the nearest one that's running: a controller needs no hand in the room
+    const con = playingWith() || (sit?.kind === 'play' && sit.console?.emu ? sit.console : null);
+    if (con) return { emu: con.emu, system: con.system };
+    if (!xr.on || sit || held?.kind === 'pad') return null;
+    let best = null, bd = 5;
+    for (const tv of tvs) { const c = onConsole(tv); if (!c?.emu) continue; const d = tv.group.position.distanceTo(camera.position); if (d < bd) { bd = d; best = c; } }
+    return best && { emu: best.emu, system: best.system };
+  },
+  onConnect: (name) => toast(`${name} connected. Start a game and play.`, false, 5000),
+  onStandUp: () => { if (sit) exitSit(); },
+});
+let padDot = null; // where a controller aims, in games that draw no crosshair
+function showPadAim() {
+  let at_ = null, tv = null;
+  for (const t of tvs) { const e = onConsole(t)?.emu, a = e?.gun && e.gun !== 'wii' && pads.aimOf(e); if (a && !a.off) { at_ = a; tv = t; break; } }
+  if (!at_) { if (padDot) padDot.visible = false; return; }
+  const uv = { x: at_.x, y: 1 - at_.y }; // undo the curved glass and the black bars
+  for (let i = 0; i < 6; i++) { const p = webTV.pagePoint(tv, uv); if (!p) { uv.x = (uv.x - 0.5) * 0.93 + 0.5; uv.y = (uv.y - 0.5) * 0.93 + 0.5; continue; } uv.x += (at_.x - p.x) * 0.8; uv.y -= (at_.y - p.y) * 0.8; }
+  if (!padDot) { padDot = new THREE.Mesh(new THREE.RingGeometry(0.014, 0.02, 24), new THREE.MeshBasicMaterial({ color: 0xff5030, transparent: true, depthTest: false, side: THREE.DoubleSide })); padDot.renderOrder = 9; }
+  if (padDot.parent !== tv.m.screen) tv.m.screen.add(padDot);
+  padDot.visible = true; padDot.position.set((uv.x - 0.5) * tv.m.sw, (uv.y - 0.5) * tv.m.sh, 0.01);
+}
 const inRange = () => activeRoomStyle()?.id === LG.RANGE_ID;
 const guns = [];
 function createGun(key) {
@@ -641,12 +667,13 @@ function aimGun(origin, dir, pull) {
   const at_ = best && webTV.hitToPage(best.tv, best.hit);
   if (gunCon && (!at_ || best.con !== gunCon)) releaseGun(); // swung off the screen
   if (!at_) return null;
+  if (pads.aimOf(best.con.emu)) { if (!pull) return null; pads.dropAim(best.con.emu); } // a controller has the aim until you shoot with the gun
   gunCon = best.con; gunSpot = at_;
   const fired = pull && !gunPull; gunPull = pull;
   gunCon.emu.aim(at_.x, at_.y, pull);
   return { point: best.hit.point, con: gunCon, fired };
 }
-function releaseGun() { if (gunCon?.emu && gunPull && gunSpot) gunCon.emu.aim(gunSpot.x, gunSpot.y, false); gunCon = null; gunPull = false; }
+function releaseGun() { if (gunCon?.emu && pads.aimOf(gunCon.emu)) { gunCon = null; gunPull = false; return; } gunCon?.emu?.aimOff?.(); if (gunCon?.emu?.aimOff) gunPull = false; if (gunCon?.emu && gunPull && gunSpot) gunCon.emu.aim(gunSpot.x, gunSpot.y, false); gunCon = null; gunPull = false; }
 let mouseGun = { x: 0, y: 0, down: false };
 function updateGuns() {
   for (const g of guns) if (g._inHand !== !!g.held) { g._inHand = !!g.held; LG.poseGun(g.m, g._inHand); }
@@ -914,7 +941,13 @@ async function powerConsole(con, on) {
       toast('The game won’t start! Take the cartridge out and blow in it (hold it, press E).', false, 7000);
       markDirty(); return;
     }
-    if (settings.emuMode === 'native' || sys.nativeOnly) {
+    if (cart.gun?.gun === 'wii' && helper.mac && g.file) { // the Mac runs it and sends the picture here
+      if (!(helper.status?.features || []).includes('wii')) { toast('Your helper is updating to support Wii light gun games. It refreshes itself within 30 minutes.', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
+      for (const o of items) if (o !== con && o.kind === 'console' && o.emu?.gun === 'wii') await powerConsole(o, false); // one at a time
+      if (!con.on) return;
+      toast(`Starting ${g.name.replace(/\s*[([].*$/, '')} on the Mac…`, false, 5000);
+      const emu = con.emu = new DolphinInstance({ helper, file: g.file, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
+    } else if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.mac) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the Mac helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
       if (!r.ok) { toast(r.error || 'Could not launch RetroArch', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
@@ -1497,7 +1530,7 @@ function enterSit(tv, kind) {
   const hud = $('#sit-hud'); hud.hidden = false;
   if (kind === 'browse') { hud.textContent = 'Browsing on the TV · your mouse and keyboard go to the page · Esc to stand up'; renderWebBar(); webTV.refreshState(tv); return; }
   hud.textContent = kind === 'play'
-    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · F2 save state · F4 load · Esc / F1 / Select+Start to stand up`
+    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · ${con?.emu?.gun === 'wii' ? 'point off the screen to reload' : 'F2 save state · F4 load'} · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
@@ -2274,6 +2307,7 @@ function frame() {
     const base = held.kind === 'record' ? 1.1 : held.kind === 'console' && held.m.kind === 'handheld' ? -0.15 : 0.12;
     if (held.kind === 'gun') held.group.rotation.set(0, 0.05, 0); else held.group.rotation.set(base, heldRot, 0);
   }
+  pads.update(dt); showPadAim();
   tickEmus(now);
   for (const tv of tvs) updateTV(tv, now, camera.position);
   updateModems(now, camera.position);
@@ -2393,5 +2427,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

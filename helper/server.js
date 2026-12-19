@@ -11,8 +11,9 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 const { createWeb } = require('./web.js');
+const { createWii } = require('./wii');
 
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -413,10 +414,14 @@ function launchNative({ system, file }) {
   return { ok: true, core: path.basename(core), pid: p.pid };
 }
 
+// ---------- Wii light gun games (helper/wii.js) ----------
+const wii = createWii({ stateDir: STATE_DIR, dolphinApp: () => config.dolphinApp || '/Applications/Dolphin.app', findRom: (f) => safeJoin(config.gamesDir, f) });
+
 // ---------- self update ----------
 let startHead = null; // the commit this process is running, read before the first pull
 try { startHead = execFileSync('git', ['-C', REPO_DIR, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
 function selfUpdate() {
+  if (wii.running()) return; // never in the middle of a game: the next check gets it
   if (!config.autoUpdate || !fs.existsSync(path.join(REPO_DIR, '.git'))) return;
   execFile('git', ['-C', REPO_DIR, 'pull', '--ff-only', '--quiet'], (err, stdout) => {
     if (err) return;
@@ -483,7 +488,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
@@ -521,6 +526,14 @@ async function handle(req, res, wifi) {
         try { return send(res, 200, await web[u.pathname.slice(9)](b)); }
         catch (e) { return send(res, e.code === 404 || e.code === 400 ? e.code : 500, { error: String(e.message || e) }); }
       }
+      case '/api/wii/stream': // a Wii light gun game's picture and sound (helper/wii.js)
+        try { return wii.stream(u.searchParams.get('id'), req, res); } catch (e) { return send(res, e.code || 500, { error: String(e.message || e) }); }
+      case '/api/wii/open': case '/api/wii/input': case '/api/wii/close': { // a paired headset may start games from the games folder, nothing else
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+        const b = await readBody(req).catch(() => ({}));
+        try { return send(res, 200, await wii[u.pathname.slice(9)](b)); }
+        catch (e) { return send(res, e.code === 404 || e.code === 400 ? e.code : 500, { error: String(e.message || e) }); }
+      }
       case '/': return send(res, 200, 'RetroDen helper ' + VERSION + ' is running. Open the RetroDen web app.');
       default: return send(res, 404, { error: 'not found' });
     }
@@ -533,8 +546,8 @@ async function handle(req, res, wifi) {
 // ---------- TV micro browsers (helper/web.js) ----------
 const web = createWeb({ stateDir: STATE_DIR, helperUrl: () => `http://127.0.0.1:${config.port}`, chromeApp: () => config.chromeApp || '/Applications/Google Chrome.app',
   localHosts: () => [...lanIPs(), ...[os.hostname(), localName()].filter(Boolean).map((h) => h.toLowerCase())] });
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { web.stop(); process.exit(0); });
-process.on('exit', () => web.stop());
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+process.on('exit', () => { web.stop(); wii.stop(); });
 
 // ---------- Quest over Wi-Fi ----------
 // An HTTPS server on the local network that serves the RetroDen site itself plus the same API,

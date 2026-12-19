@@ -9,11 +9,11 @@
 // (the one you're sitting at) receives gamepad input.
 (function () {
   const real = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
+  const manual = () => { try { return !!parent.__emuManual; } catch { return false; } };
   window.__active = false;
-  navigator.getGamepads = () => (window.__active ? real() : [null, null, null, null]);
+  navigator.getGamepads = () => (window.__active && !manual() ? real() : [null, null, null, null]);
   // ---- in VR the browser stops the page's own frame clock (requestAnimationFrame), which is what a core runs on:
   // the room then calls __tick from the headset's frame loop instead (js/emu.js).
-  const manual = () => { try { return !!parent.__emuManual; } catch { return false; } };
   const realRAF = window.requestAnimationFrame.bind(window);
   let waiting = new Map(), rafId = 0, armed = false;
   const run = (ts) => { const now = waiting; waiting = new Map(); for (const f of now.values()) { try { f(ts); } catch (e) { if (e !== 'unwind') setTimeout(() => { throw e; }); } } };
@@ -121,7 +121,7 @@ notification_show_remap_load = "false"
     if (e.code === 'Escape' || e.code === 'F1') { e.preventDefault(); post({ type: 'exit' }); }
   }, true);
   setInterval(() => {
-    if (!window.__active) return;
+    if (!window.__active || manual()) return; // in the headset the room reads them (js/gamepads.js)
     for (const p of real()) if (p && p.buttons[8] && p.buttons[9] && p.buttons[8].pressed && p.buttons[9].pressed) post({ type: 'exit' });
   }, 150);
   // ---- saves: in-game saves persist in EmulatorJS's own storage; save states go to Cache Storage
