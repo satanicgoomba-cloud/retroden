@@ -51,3 +51,6 @@ Pause (Esc) or Settings: TV look (Auto by era, CRT scanlines, arcade, composite/
 
 ## Video formats
 mp4/m4v/mov/webm play directly. mkv/avi/wmv/ts etc. are remuxed or transcoded on the fly by the helper (needs `ffmpeg`: `brew install ffmpeg`).
+
+## Light guns
+Games that used a light gun are found by name (`js/lightgun.js`). Start one from the **Light gun** filter in the Games menu, or in the built-in **Light gun gallery** room: the controller becomes the gun, and you aim at the TV and pull the trigger (mouse and click on a computer).

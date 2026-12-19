@@ -1,6 +1,7 @@
 // Hardware: placeholder box models for every system (console, handheld or cabinet),
 // their controllers and AV cables, plus local "packages" that replace any of them
 // with your own .glb models and rename anything. Packages never leave your machine.
+import { rangeStyle } from './lightgun.js';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -79,7 +80,7 @@ export const PKG = { active: [], names: {}, systems: {}, hardware: {}, controlle
 
 // sources: [{ id, json, resolve(path) -> Promise<url> }]
 export async function applyPackages(sources) {
-  PKG.active = []; PKG.errors = []; PKG.rooms = [];
+  PKG.active = []; PKG.errors = []; PKG.rooms = [rangeStyle()]; // the light gun room is always there
   for (const k of ['names', 'systems', 'hardware', 'controllers', 'tvs', 'media']) PKG[k] = {};
   for (const src of sources) {
     const j = src.json || {};

@@ -189,18 +189,20 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     if (changed) redraw();
   }
 
+  const GUNS = '*guns'; // not a system: every light gun game
   function gameList() {
     const all = safe(() => data.games() || [], []);
     const systems = [...new Set(all.map((c) => c.system))];
-    if (sysFilter && !systems.includes(sysFilter)) sysFilter = '';
-    const list = sysFilter ? all.filter((c) => c.system === sysFilter) : all;
-    return { all, systems, list };
+    if (sysFilter && sysFilter !== GUNS && !systems.includes(sysFilter)) sysFilter = '';
+    const guns = all.filter((c) => data.isGunGame?.(c));
+    const list = sysFilter === GUNS ? guns : sysFilter ? all.filter((c) => c.system === sysFilter) : all;
+    return { all, systems, list, guns };
   }
 
   function drawGames(g, p) {
-    const { all, systems, list } = gameList();
+    const { all, systems, list, guns } = gameList();
     // system chips (paged with ‹ ›)
-    const chips = [['', 'All'], ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
+    const chips = [['', 'All'], ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
     chipOff = Math.min(chipOff, Math.max(0, chips.length - 1));
     g.font = FONT(600, 28);
     const cy = 70, ch = 46, left = 16 + 46, right = p.W - 16 - 46;
@@ -239,7 +241,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       g.fillStyle = C.cyan; g.font = FONT(500, 26);
       g.fillText(fitText(g, safe(() => data.systemLabel(cart.system), cart.system) || cart.system, bx - 34), 28, y + 31);
       p.button('take:' + cart.key, bx, y + 6, btnW, ROW_H - 18, 'Take', () => { close(); safe(() => data.takeGame(cart)); }, { size: 28 });
-      p.button('play:' + cart.key, bx + btnW + 8, y + 6, btnW, ROW_H - 18, 'Play', () => { close(); safe(() => data.playGame(cart)); }, { style: 'primary', size: 28 });
+      p.button('play:' + cart.key, bx + btnW + 8, y + 6, btnW, ROW_H - 18, 'Play', () => { close(); safe(() => data.playGame(cart, sysFilter === GUNS)); }, { style: 'primary', size: 28 });
     }
     const range = list.length ? `${first + 1}–${Math.min(list.length, first + LIST_ROWS)} of ${list.length}` : '';
     drawFooter(g, p, list.length > LIST_ROWS ? `${range} · right stick ↕ scrolls` : range ? `${range} · Take = into your hand` : '', { key: 'games', total: list.length, rows: LIST_ROWS });

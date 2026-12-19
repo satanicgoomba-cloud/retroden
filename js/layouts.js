@@ -65,6 +65,20 @@ export const LAYOUTS = {
     },
     decorPosters: { '90s-static-moth': [-1.2, 1.75, -3.485, 0] },
   },
+  // shooting gallery: a counter with the guns in front of one giant TV, the light gun games on the west wall
+  lightgun: {
+    spawn: [0, 0.9, 180],
+    stands: [[-1.98, -3.2, 0, 1.9, 0.45, 0.5], [1.98, -3.2, 0, 1.9, 0.45, 0.5], [-3.55, 2.3, 90, 1.3, 0.5, 0.6]],
+    tables: [[0, -0.95, 0, 2.3, 0.82, 0.36, '#6e2018']],
+    coffee: [2.6, 1.5, 0], lamp: [3.5, 3.0], turntable: [1.0, 3.22, 180], window: 'south',
+    shelves: [[-3.83, -1.5, 90], [-3.83, 0.0, 90]],
+    shelfLights: [[-2.5, -0.7], [2.4, -0.6]],
+    posters: [],
+    tvs: [['giant96', 0, 0, -2.94, 0], ['black94', -3.55, 0.5, 2.3, 90]],
+    consoles: [[-1.45, 0.45, -3.15, 0], [1.45, 0.45, -3.15, 0], [-2.05, 0.45, -3.15, 0], [2.05, 0.45, -3.15, 0], [-2.62, 0.45, -3.15, 0], [2.62, 0.45, -3.15, 0]],
+    cabinets: [[3.5, 2.3, -90]],
+    guns: [[-0.4, 0.82, -0.95, 12], [0.4, 0.82, -0.95, -12]],
+  },
 };
 export function layoutFor(style) {
   const key = style ? style.layout || style.id.split(':').pop() : 'classic';

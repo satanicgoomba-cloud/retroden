@@ -25,14 +25,15 @@ window.addEventListener('message', (e) => {
 });
 
 export class EmuInstance {
-  constructor({ core, romUrl, name, onExit, onStart, onToast }) {
+  constructor({ core, romUrl, name, gun, ext, onExit, onStart, onToast }) {
+    this.gun = gun || '';
     this.id = 'emu' + ++seq;
     this.onExit = onExit; this.onStart = onStart; this.onToast = onToast;
     this.texture = null; this.aspect = 4 / 3;
     const f = document.createElement('iframe');
     f.className = 'emu-frame';
     f.allow = 'autoplay; gamepad; fullscreen';
-    f.src = `emu.html?id=${this.id}&core=${encodeURIComponent(core)}&rom=${encodeURIComponent(romUrl)}&name=${encodeURIComponent(name)}`;
+    f.src = `emu.html?id=${this.id}&core=${encodeURIComponent(core)}&rom=${encodeURIComponent(romUrl)}&name=${encodeURIComponent(name)}${gun ? `&gun=${gun}&ext=${encodeURIComponent(ext || '')}` : ''}`;
     document.getElementById('emu-host').appendChild(f);
     this.frame = f;
     instances.set(this.id, this);
@@ -84,6 +85,8 @@ export class EmuInstance {
   }
   send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
   input(index, value) { this.send({ type: 'input', index, value }); }
+  /** Light gun: aim at x, y of the picture (0…1 from the top left), trigger pulled or not. */
+  aim(x, y, pull) { this.send({ type: 'gun', x, y, pull: !!pull }); }
   reset() { this.send({ type: 'reset' }); }
   saveState() { this.send({ type: 'saveState' }); }
   loadState() { this.send({ type: 'loadState' }); }

@@ -9,6 +9,7 @@
 //  - holding a running console's controller (or a handheld) turns the Touch controllers into that game pad
 // Locomotion moves an offset reference space, so `camera.position` stays the head's world position.
 import * as THREE from 'three';
+import { GUN_SIGHT } from './lightgun.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const BTN = { trigger: 0, grip: 1, stick: 3, a: 4, b: 5 }; // xr-standard mapping (Touch: A/X = 4, B/Y = 5)
@@ -316,14 +317,14 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   const padSent = new Map(); let padEmu = null;
   function padSet(emu, idx, val) { if ((padSent.get(idx) || 0) === val) return; padSent.set(idx, val); emu.input(idx, val); }
   function padRelease() { if (padEmu) for (const [idx, v] of padSent) if (v) padEmu.input(idx, 0); padSent.clear(); padEmu = null; }
-  function padUpdate(emu, system) {
+  function padUpdate(emu, system, gunHand = null) {
     if (emu !== padEmu) { padRelease(); padEmu = emu; try { emu.resumeAudio(); } catch { /* */ } }
     const L = handBy('left'), R = handBy('right');
     const pr = (h, b) => !!h?.btn[b];
     const ax = (h, i) => h?.axes[i] || 0;
     padSet(emu, PAD.A, pr(R, 'a') ? 1 : 0); padSet(emu, PAD.B, pr(R, 'b') ? 1 : 0);
     padSet(emu, PAD.X, pr(L, 'a') ? 1 : 0); padSet(emu, PAD.Y, pr(L, 'b') ? 1 : 0);
-    padSet(emu, PAD.L, pr(L, 'trigger') ? 1 : 0); padSet(emu, PAD.R, pr(R, 'trigger') ? 1 : 0);
+    padSet(emu, PAD.L, gunHand !== L && pr(L, 'trigger') ? 1 : 0); padSet(emu, PAD.R, gunHand !== R && pr(R, 'trigger') ? 1 : 0);
     padSet(emu, PAD.SELECT, pr(L, 'stick') ? 1 : 0); padSet(emu, PAD.START, pr(R, 'stick') ? 1 : 0);
     const lx = ax(L, 0), ly = ax(L, 1), rx = ax(R, 0), ry = ax(R, 1);
     const an = (v) => (Math.abs(v) < 0.15 ? 0 : Math.round(Math.min(1, Math.abs(v)) * 16) / 16 * 0x7fff | 0);
@@ -336,6 +337,35 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     }
     padSet(emu, 20, rx > 0 ? an(rx) : 0); padSet(emu, 21, rx < 0 ? an(rx) : 0);
     padSet(emu, 22, ry > 0 ? an(ry) : 0); padSet(emu, 23, ry < 0 ? an(ry) : 0);
+  }
+
+  // ---------------------------------------------------------------- light gun
+  // Held, or put into your hand when you sit down to a light gun game. It shoots exactly where the hand points.
+  let prop = null, gunSide = 'right', kick = 0; // prop: the gun you get while sitting
+  const gunBusy = new Set(); // hands whose trigger went down on a menu
+  function gunUpdate(dt, sit, menuOpen) {
+    const heldGun = hands.find((h) => h.holding?.kind === 'gun') || null;
+    const seated = sit?.kind === 'play' && !!sit.console?.emu?.gun;
+    if (seated && !heldGun) for (const h of hands) if (h.src && down(h, 'trigger') && !onPanel(h)) gunSide = h.hand || gunSide; // the hand that shoots has the gun
+    const h = heldGun || (seated ? handBy(gunSide) || hands.find((x) => x.src) : null);
+    if (prop) prop.group.visible = !!h && !heldGun;
+    for (const x of hands) if (x.model) x.model.visible = x !== h;
+    if (!h) { api.releaseGun(); return null; }
+    if (!heldGun && !prop) { prop = api.makeGun(); scene.add(prop.group); }
+    const m = heldGun ? heldGun.holding.m : prop, g = m.group;
+    if (heldGun && g.parent !== scene) scene.attach(g);
+    kick = Math.max(0, kick - dt * 9);
+    h.ctrl.matrixWorld.decompose(g.position, g.quaternion, _wp); // (_wp: scale, unused)
+    const up = _o.set(0, 1, 0).applyQuaternion(g.quaternion), dir = new THREE.Vector3(0, 0, -1).applyQuaternion(g.quaternion);
+    const from = g.position.clone().addScaledVector(up, GUN_SIGHT);
+    g.position.addScaledVector(dir, -0.012 * kick); g.scale.setScalar(1);
+    m.trigger.position.z = h.btn.trigger ? -0.019 : -0.024;
+    g.updateMatrixWorld(true);
+    if (!h.btn.trigger) gunBusy.delete(h); else if (onPanel(h)) gunBusy.add(h);
+    const shot = menuOpen && onPanel(h) ? (api.releaseGun(), null) : api.aimGun(from, dir, h.btn.trigger && !gunBusy.has(h));
+    h.gunPoint = shot ? shot.point : null;
+    if (shot?.fired || (!shot && down(h, 'trigger') && !onPanel(h))) { kick = 1; pulse(h.src, shot ? 0.9 : 0.3, 45); }
+    return h;
   }
 
   // ---------------------------------------------------------------- visuals: teleport arc, hint label
@@ -539,7 +569,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     // ---------- playing: Touch controllers are the game pad
     const playEmu = pw?.emu || (sit && sit.kind === 'play' ? sit.console?.emu : null) || null;
     if (pw !== wasPlaying) { playGripSeen = hands.some((h) => h.btn.grip); wasPlaying = pw; if (!pw && !sit) padRelease(); }
-    if (playEmu) padUpdate(playEmu, (pw || sit.console).system);
+    const gunHand = gunUpdate(dt, sit, menuOpen);
+    if (playEmu) padUpdate(playEmu, (pw || sit.console).system, gunHand);
     else if (padEmu) padRelease();
 
     if (pw) {
@@ -698,6 +729,11 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
           h.laser.visible = h.dot.visible = true; h.dot.position.copy(hit.point);
         }
       }
+      // a light gun puts a small dot where it's aimed
+      if (h === gunHand) {
+        h.laser.visible = h.dot.visible = false;
+        if (h.gunPoint) { h.dot.position.copy(h.gunPoint); h.dot.visible = true; }
+      }
       // hover haptics
       const hk = h.near?.item || (touch ? touch.item.key + ':' + touch.mesh.name : null) || h.ray?.item || null;
       if (hk && hk !== h.hoverKey) pulse(h.src, 0.15, 10);
@@ -717,7 +753,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
       if (lines) hint = [{ lines, h }];
     } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
-    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, 'A B X Y · triggers L/R · stick clicks Sel/Start', 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
+    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start', 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
       for (const h of [R, L]) {
@@ -765,6 +801,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (it.kind === 'plug') return `AV cable · ${it.console.m.name}`;
     if (it.kind === 'pad') return `${it.console.m.name} · controller ${it.index + 1}`;
     if (it.kind === 'turntable') return 'Turntable';
+    if (it.kind === 'gun') return 'Light gun';
     return it.m?.name || it.kind;
   }
 
@@ -839,7 +876,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   });
   renderer.xr.addEventListener('sessionend', () => {
     if (!on) { session = null; return; } // a session that failed to start: three still reports its end
-    on = false; session = null; baseRef = null; padRelease(); hideArc(); label.set([], null);
+    on = false; session = null; baseRef = null; padRelease(); hideArc(); label.set([], null); api.releaseGun(); if (prop) prop.group.visible = false;
     renderer.xr.setReferenceSpace(null);
     for (const h of hands) { h.laser.visible = h.dot.visible = false; h.holding = null; h.follow = null; }
     keyboard(null); menu?.close();

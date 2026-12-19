@@ -65,8 +65,49 @@
   window.EJS_disableAutoLang = true;
   window.EJS_noAutoFocus = true;
   if (q.get('bios')) window.EJS_biosUrl = q.get('bios');
+  // the light gun is the core's mouse pointer. A pull lasts at least a few frames, or the game could miss it.
+  let pulled = false, pulledAt = 0, letGo = 0;
+  function mouse(type, x, y) {
+    const c = document.querySelector('#game canvas'); if (!c) return;
+    const r = c.getBoundingClientRect(); // (the core counts in canvas pixels, whatever the page's size is)
+    c.dispatchEvent(new MouseEvent(type, { bubbles: false, cancelable: true, button: 0, clientX: Math.trunc(r.left) + x * c.width, clientY: Math.trunc(r.top) + y * c.height }));
+  }
+  function aimGun({ x, y, pull }) {
+    if (pulled && !pull && !letGo) letGo = setTimeout(() => { letGo = 0; pulled = false; mouse('mouseup', x, y); }, Math.max(0, pulledAt + 80 - performance.now()));
+    if (!letGo) mouse('mousemove', x, y); // the shot lands where it was aimed
+    if (pull && !pulled) { pulled = true; pulledAt = performance.now(); mouse('mousedown', x, y); }
+  }
   const post = (m) => parent.postMessage({ ...m, id: window.__id, src: 'retroden-emu' }, '*');
-  window.EJS_ready = () => post({ type: 'ready' });
+  // ---- light gun games: plug the gun into the right port before the core starts (js/lightgun.js picks `gun`).
+  // These builds have no light gun input, only a pointer, so each core is put in its touchscreen mode.
+  const GUNS = {
+    phaser: { core: 'Genesis Plus GX', port: 1, device: 260, opts: { genesis_plus_gx_gun_input: 'touchscreen' } },
+    menacer: { core: 'Genesis Plus GX', port: 2, device: 516, opts: { genesis_plus_gx_gun_input: 'touchscreen' } },
+    scope: { core: 'Snes9x', port: 2, device: 260, opts: { snes9x_lightgun_mode: 'Touchscreen' } },
+    zapper: { core: 'FCEUmm', port: 2, device: 258, opts: { fceumm_zapper_mode: 'touchscreen' } },
+  };
+  const gun = GUNS[q.get('gun')];
+  function plugGun() {
+    const ej = window.EJS_emulator, start = ej.startGame;
+    ej.startGame = function () {
+      try {
+        const FS = this.gameManager.FS, ext = q.get('ext');
+        // the core tells a Master System game from a Genesis one by the end of its file name
+        if (ext && !this.fileName.toLowerCase().endsWith('.' + ext)) { const name = this.fileName + '.' + ext; FS.rename('/' + this.fileName, '/' + name); this.fileName = name; }
+        const cfg = '/home/web_user/.config/retroarch/retroarch.cfg', dir = '/retroden-remaps';
+        FS.writeFile(cfg, FS.readFile(cfg, { encoding: 'utf8' }) + `input_remapping_directory = "${dir}"
+notification_show_remap_load = "false"
+`);
+        FS.mkdir(dir); FS.mkdir(`${dir}/${gun.core}`);
+        FS.writeFile(`${dir}/${gun.core}/${gun.core}.rmp`, `input_libretro_device_p${gun.port} = "${gun.device}"
+`);
+      } catch (e) { console.warn('light gun', e); }
+      const r = start.call(this);
+      for (const [k, v] of Object.entries(gun.opts)) { try { this.gameManager.setVariable(k, v); } catch {} }
+      return r;
+    };
+  }
+  window.EJS_ready = () => { if (gun) plugGun(); post({ type: 'ready' }); };
   window.EJS_onGameStart = () => {
     const tryCanvas = (n = 0) => {
       const c = document.querySelector('#game canvas');
@@ -105,6 +146,7 @@
   window.addEventListener('message', (e) => {
     const d = e.data; if (!d || d.to !== 'retroden-emu') return;
     if (d.type === 'input') { try { gm().simulateInput(d.player || 0, d.index, d.value); } catch {} }
+    if (d.type === 'gun') aimGun(d);
     if (d.type === 'reset') { try { gm().restart(); say('Reset'); } catch {} }
     if (d.type === 'saveState') saveState();
     if (d.type === 'loadState') loadState();

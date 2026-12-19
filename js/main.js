@@ -9,6 +9,7 @@ import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './l
 import { setupXR } from './xr.js';
 import * as GD from './gdrive.js';
 import { createShelf, spineMesh } from './shelf.js';
+import * as LG from './lightgun.js';
 import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
@@ -186,6 +187,7 @@ async function buildRoom() {
   nowPlayingSpot = { pos: onCred(-0.42, 0.62, -0.15), rotY: credR };
   scene.add(put(M.box(0.32, 0.015, 0.06, M.mat(0x222222), 0, 0, 0), -0.42, 0.627, -0.11));
   if (style) await buildRoomStyle(style);
+  if (inRange()) LG.buildRange(scene, (g) => { addStatic(g); });
 }
 // Package room style extras: decor models, posters and the fill-light tint.
 async function buildRoomStyle(style) {
@@ -617,6 +619,50 @@ function updateTV(tv, now, camPos) {
   if (tv.web && userInteracted) webTV.updateAudio(tv, vol, pan, tv.source === SOURCE_WEB);
 }
 
+// ============================================================ light guns (js/lightgun.js)
+// Aim at a TV that shows a running light gun game and pull the trigger. Sitting down to one puts the gun in your hand.
+const inRange = () => activeRoomStyle()?.id === LG.RANGE_ID;
+const guns = [];
+function createGun(key) {
+  const m = LG.makeLightGun(guns.length % 2 ? 0x8a8f98 : 0xff6a1a); LG.poseGun(m, false);
+  const gun = { kind: 'gun', key, group: m.group, m };
+  guns.push(gun); return registerItem(gun);
+}
+const _gray = new THREE.Raycaster(), _gp = new THREE.Vector3();
+let gunCon = null, gunPull = false, gunSpot = null; // the game being shot at; where the last aim was on its picture
+function aimGun(origin, dir, pull) {
+  _gray.set(origin, dir);
+  let best = null;
+  for (const tv of tvs) {
+    const con = onConsole(tv); if (!con?.emu?.gun || tv.held) continue;
+    const hit = _gray.intersectObject(tv.m.screen, false)[0];
+    if (hit && (!best || hit.distance < best.hit.distance)) best = { tv, con, hit };
+  }
+  const at_ = best && webTV.hitToPage(best.tv, best.hit);
+  if (gunCon && (!at_ || best.con !== gunCon)) releaseGun(); // swung off the screen
+  if (!at_) return null;
+  gunCon = best.con; gunSpot = at_;
+  const fired = pull && !gunPull; gunPull = pull;
+  gunCon.emu.aim(at_.x, at_.y, pull);
+  return { point: best.hit.point, con: gunCon, fired };
+}
+function releaseGun() { if (gunCon?.emu && gunPull && gunSpot) gunCon.emu.aim(gunSpot.x, gunSpot.y, false); gunCon = null; gunPull = false; }
+let mouseGun = { x: 0, y: 0, down: false };
+function updateGuns() {
+  for (const g of guns) if (g._inHand !== !!g.held) { g._inHand = !!g.held; LG.poseGun(g.m, g._inHand); }
+  if (xr.on) return; // the headset aims with the hand (js/xr.js)
+  const seated = sit?.kind === 'play' && !sit.back && sit.t >= 1 && sit.console?.emu?.gun;
+  renderer.domElement.style.cursor = seated ? 'crosshair' : '';
+  if (seated) _gray.setFromCamera(_ndc.set(mouseGun.x, mouseGun.y), camera);
+  else if (held?.kind === 'gun' && controls.isLocked) _gray.setFromCamera(_ndc.set(0, 0), camera);
+  else { if (gunCon) releaseGun(); return; }
+  aimGun(_gray.ray.origin.clone(), _gray.ray.direction.clone(), mouseGun.down);
+}
+addEventListener('mousemove', (e) => { const r = renderer.domElement.getBoundingClientRect(); mouseGun.x = ((e.clientX - r.left) / r.width) * 2 - 1; mouseGun.y = -((e.clientY - r.top) / r.height) * 2 + 1; });
+addEventListener('mousedown', (e) => { if (e.button === 0 && e.target === renderer.domElement) mouseGun.down = true; });
+addEventListener('mouseup', (e) => { if (e.button === 0) mouseGun.down = false; });
+function tapPad(emu, index) { emu.input(index, 1); setTimeout(() => emu.input(index, 0), 120); }
+
 // ============================================================ dial-up modems → TV micro browsers (helper/web.js on the Mac)
 const webTV = createWebTV({ helper, ensureAudio, toast });
 const modems = [];
@@ -838,6 +884,7 @@ function insertCart(con, cart, animate = false) {
 }
 function ejectCart(con, toHand = true) {
   const cart = con.cart; if (!cart) return null;
+  con.wantGun = false;
   if (con.on) powerConsole(con, false);
   con.cart = null; cart.inConsole = null;
   if (cart.discMesh) { cart.discMesh.removeFromParent(); cart.discMesh = null; if (con.m.lid) { const wasOpen = con.m.lid.target; con.m.lid.target = 1; if (!wasOpen) setTimeout(() => { if (!con.cart) con.m.lid.target = 0; }, 600); } }
@@ -878,8 +925,9 @@ async function powerConsole(con, on) {
     } else {
       const romUrl = await romSource(g);
       if (!con.on) return;
+      const gun = cart.gun?.gun && (!cart.gun.pad || con.wantGun || inRange()) ? cart.gun : null;
       con.emu = new EmuInstance({
-        core: sys.core, romUrl, name: `${con.cart.system}-${g.name}`,
+        core: gun ? gun.core : sys.core, gun: gun?.gun, ext: g.ext || extOf(g.file || ''), romUrl, name: `${con.cart.system}-${g.name}`,
         onExit: () => exitSit(),
         onToast: (t) => toast(t, false, 2000),
         onStart: () => { if ((sit && sit.console === con) || playingWith() === con) con.emu.setGamepad(true); if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) autoCache(g); },
@@ -1012,7 +1060,7 @@ function createCart(game, system) {
   const { group, labelMesh } = HW.makePackageMedia(system, genericLabelMat(system)) || M.makeMediaObject(sys, genericLabelMat(system));
   let key = 'cart:' + (game.file || game.name);
   for (let n = 2; items.some((x) => x.key === key); n++) key = `cart:${game.file || game.name}#${n}`; // e.g. the same ROM dropped twice
-  const cart = { kind: 'cart', key, system, game, group, labelMesh, dims: group.userData.dims, home: null };
+  const cart = { kind: 'cart', key, system, game, group, labelMesh, dims: group.userData.dims, home: null, gun: LG.gunFor(system, game.name) };
   return registerItem(cart);
 }
 
@@ -1025,7 +1073,25 @@ function returnHome(cart) {
   rebuildTargets(); markDirty();
 }
 
+// The light gun room: only light gun games, covers facing you.
+function shelveGunGames() {
+  const ORDER = [3, 2, 4, 1]; let bi = 0, si = 0, x = null;
+  for (const c of [...games].sort((a, b) => a.system.localeCompare(b.system) || a.game.name.localeCompare(b.game.name))) {
+    const w = c.dims[0] + 0.035;
+    if (c.gun && bi < bookcases.length) {
+      let slot = bookcases[bi].slots[ORDER[si]]; if (x === null) x = slot.x0;
+      if (x + w > slot.x1) { x = null; if (++si >= ORDER.length) { si = 0; bi++; } if (bi < bookcases.length) { slot = bookcases[bi].slots[ORDER[si]]; x = slot.x0; } }
+      if (bi < bookcases.length) {
+        const g = bookcases[bi].group, pos = g.localToWorld(new THREE.Vector3(x + w / 2, slot.y, 0.07));
+        c.home = { pos, rotY: g.rotation.y, bay: bi }; c.faceOut = true;
+        c.group.position.copy(pos); c.group.rotation.set(0, g.rotation.y, 0); x += w; continue;
+      }
+    }
+    c.group.visible = false; c.home = null; c.offShelf = true; // the rest of the library is in the Games menu
+  }
+}
 function shelveLibrary() {
+  if (inRange()) return shelveGunGames();
   // place carts on bookcases, grouped by system
   let bi = 0, si = 0, x = null;
   const bc = () => bookcases[bi];
@@ -1291,6 +1357,14 @@ function actionsFor(t) {
     } else if (t && t.normal.y > 0.55) {
       A.click = ['Place', () => placeAt(held, t.hit.point, yaw() + heldRot)];
     }
+    if (held.kind === 'gun') {
+      const con = gunCon || tvs.map(onConsole).find((c) => c?.emu?.gun);
+      A.title = 'Light gun' + (con ? ' · ' + con.cart.game.name : ' · start a light gun game, then aim at its TV');
+      if (A.click?.[0] !== 'Place' || gunCon) A.click = gunCon ? ['Shoot', () => {}] : null;
+      if (con) A.e = ['Start button', () => tapPad(con.emu, 3)];
+      A.q = ['Put down (F)', () => returnOrDrop(held)];
+      return A;
+    }
     if (held.kind === 'pad') {
       const con = held.console;
       A.title = `${con.m.name} · controller ${held.index + 1}` + (playingWith() ? ` · playing ${con.cart.game.name}` : con.on ? '' : ' · console is off');
@@ -1337,6 +1411,9 @@ function actionsFor(t) {
     const con = it.console;
     A.title = `${con.m.name} · controller ${it.index + 1}` + (con.on && con.emu ? ' · pick up to play' : '');
     A.click = ['Pick up controller', () => hold(it)];
+  } else if (it.kind === 'gun') {
+    A.title = 'Light gun';
+    A.click = ['Pick up light gun', () => hold(it)];
   } else if (it.kind === 'modem') {
     const tv = it.state === 'idle' ? tvUnder(it) : it.tv;
     A.title = 'Dial-up modem' + (tv ? ' · on ' + tv.m.name : ' · put it on top of a TV') + (it.state === 'dialing' ? ' · dialing…' : it.state === 'online' ? ' · connected' : '');
@@ -1420,7 +1497,7 @@ function enterSit(tv, kind) {
   const hud = $('#sit-hud'); hud.hidden = false;
   if (kind === 'browse') { hud.textContent = 'Browsing on the TV · your mouse and keyboard go to the page · Esc to stand up'; renderWebBar(); webTV.refreshState(tv); return; }
   hud.textContent = kind === 'play'
-    ? `Playing ${con?.cart?.game.name || ''} · keyboard or gamepad · F2 save state · F4 load · Esc / F1 / Select+Start to stand up`
+    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · F2 save state · F4 load · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
@@ -1593,10 +1670,14 @@ async function buildWorld() {
     }
   }
   shelveLibrary();
+  if (games.some((c) => c.gun?.gun)) { // a gun to pick up (the light gun room has two on its counter)
+    const spots = L.guns || [[L.coffee[0] + 0.08, 0.42, L.coffee[1] + 0.05, 25]];
+    spots.forEach(([x, y, z, r], i) => { const g = createGun('gun:' + (i + 1)); at(g.group, x, groundAt(_v1.set(x, y, z)), z, rad(r)); });
+  }
 
   // consoles: one per system you own (most games first), next to the TVs
   const counts = {};
-  for (const c of games) counts[c.system] = (counts[c.system] || 0) + 1;
+  for (const c of games) if (!inRange() || c.gun) counts[c.system] = (counts[c.system] || 0) + 1;
   const sysOrder = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
   if (!sysOrder.length) sysOrder.push('nes', 'snes', 'genesis');
   const extraSpots = [];
@@ -1647,7 +1728,7 @@ async function buildWorld() {
   }
   // auto-insert a game into each empty default console (EmuVR-style ready-to-play)
   for (const con of items.filter((i) => i.kind === 'console' && !i.cart && !saved.has(i.key))) {
-    const cart = games.find((g) => g.system === con.system && !g.inConsole && !saved.has(g.key));
+    const cart = games.find((g) => g.system === con.system && !g.inConsole && !saved.has(g.key) && (!inRange() || g.gun));
     if (cart) insertCart(con, cart);
   }
   // cables: restore saved plugs, plug default consoles into the nearest free input
@@ -1685,7 +1766,7 @@ async function buildWorld() {
     setTVSource(tv, SOURCE_OFF, { force: true });
   }
   // the library on the shelves: batched. Games that didn't fit wait outside the scene.
-  const atHome = (c) => c.home && !c.inConsole && !c.held && c.group.parent === scene && c.group.position.distanceTo(c.home.pos) < 0.001;
+  const atHome = (c) => c.home && !c.faceOut && !c.inConsole && !c.held && c.group.parent === scene && c.group.position.distanceTo(c.home.pos) < 0.001;
   shelf.build(games.filter(atHome), (c) => c.home.bay);
   for (const c of games) if (c.offShelf && !c.inConsole && !c.group.visible) shelf.stash(c);
   applyLite();
@@ -1737,9 +1818,9 @@ function renderMenu() {
 function renderLibrary() {
   const sel = $('#lib-system');
   const sysIds = [...new Set(games.map((g) => g.system))];
-  if (sel.options.length !== sysIds.length + 1) sel.innerHTML = '<option value="">All systems</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
+  if (sel.options.length !== sysIds.length + 2) sel.innerHTML = '<option value="">All systems</option><option value="gun">Light gun games</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
   const q = $('#lib-search').value.toLowerCase(), sv = sel.value;
-  const list = games.filter((g) => (!sv || g.system === sv) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
+  const list = games.filter((g) => (!sv || (sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
   const offBtn = (g) => {
     const f = g.game.file; if (!f || SYSTEMS[g.system].nativeOnly) return '';
     if (downloading.has(f)) return `<span class="tag" data-prog="${esc(f)}">${Math.round(downloading.get(f) * 100)}%</span>`;
@@ -1748,14 +1829,14 @@ function renderLibrary() {
   $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
     : `<p class="meta">${helper.ok ? 'No games found. Put ROMs in your Drive folder: <b>' + esc(helper.status?.config.gamesDir) + '</b>/&lt;System&gt;/' : 'Start the helper to load your Drive library, or drag ROM files onto this window.'}</p>`;
   $('#lib-list').querySelectorAll('[data-hold]').forEach((b) => b.onclick = () => { const c = games.find((x) => x.key === b.dataset.hold); if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); toggleMenu(false); });
-  $('#lib-list').querySelectorAll('[data-play]').forEach((b) => b.onclick = () => quickPlay(games.find((x) => x.key === b.dataset.play)));
+  $('#lib-list').querySelectorAll('[data-play]').forEach((b) => b.onclick = () => quickPlay(games.find((x) => x.key === b.dataset.play), sv === 'gun'));
   $('#lib-list').querySelectorAll('[data-off]').forEach((b) => b.onclick = () => saveOffline(games.find((x) => x.key === b.dataset.off).game));
   $('#lib-list').querySelectorAll('[data-unoff]').forEach((b) => b.onclick = async () => { await removeOffline(games.find((x) => x.key === b.dataset.unoff).game); renderLibrary(); });
   navigator.storage?.estimate?.().then((e) => { const el = $('#lib-storage'); if (el) el.textContent = `Offline storage: ${(e.usage / 1e6).toFixed(0)} MB used of ${(e.quota / 1e9).toFixed(0)} GB`; });
 }
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
-async function quickPlay(cart) {
+async function quickPlay(cart, wantGun = false) {
   const ok = (i) => i.kind === 'console' && consoleAccepts(i.system, cart.system);
   let con = items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
   if (!con) {
@@ -1766,7 +1847,8 @@ async function quickPlay(cart) {
   if (cart.inConsole && cart.inConsole !== con) ejectCart(cart.inConsole, false);
   if (held === cart) held = null;
   cart.group.visible = true; loadLabel(cart);
-  if (con.cart !== cart) { if (con.on) await powerConsole(con, false); insertCart(con, cart); }
+  if (con.cart !== cart || (wantGun && con.emu && !con.emu.gun && cart.gun)) { if (con.on) await powerConsole(con, false); if (con.cart !== cart) insertCart(con, cart); }
+  con.wantGun = wantGun;
   $('#menu').hidden = true;
   const go = () => {
     if (con.m.kind === 'handheld' || con.m.kind === 'cabinet') enterSit(con, 'play');
@@ -2120,6 +2202,7 @@ const xr = setupXR({
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     isParked: (it) => shelf.isParked(it),
     pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith, setTVScale,
+    aimGun, releaseGun, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
     hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
@@ -2141,7 +2224,7 @@ const xr = setupXR({
     games: () => games,
     systemLabel: (s) => SYSTEMS[s]?.label || s,
     takeGame: (c) => { if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); },
-    playGame: (c) => quickPlay(c),
+    playGame: (c, gun) => quickPlay(c, gun), isGunGame: (c) => !!c.gun,
     channels: () => [
       ...channels.map((c, i) => ({ label: `CH ${chNum(i)} · ${c.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'ch:' + i); sitAt(t); } } })),
       ...shows.map((s, i) => ({ label: `On demand · ${s.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'show:' + i); sitAt(t); } } })),
@@ -2189,11 +2272,12 @@ function frame() {
   if (controls.isLocked && !sit) target = pick(); else target = xr.on ? xr.target : null;
   if (held && !xr.on) {
     const base = held.kind === 'record' ? 1.1 : held.kind === 'console' && held.m.kind === 'handheld' ? -0.15 : 0.12;
-    held.group.rotation.set(base, heldRot, 0);
+    if (held.kind === 'gun') held.group.rotation.set(0, 0.05, 0); else held.group.rotation.set(base, heldRot, 0);
   }
   tickEmus(now);
   for (const tv of tvs) updateTV(tv, now, camera.position);
   updateModems(now, camera.position);
+  updateGuns();
   updateHardware(now);
   shelf.update(camera.position);
   renderer.shadowMap.needsUpdate = !!held || now < shadowUntil;
@@ -2309,5 +2393,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();
