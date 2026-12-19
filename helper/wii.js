@@ -54,29 +54,29 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
   async function ramDisk() {
     leftovers();
     fs.mkdirSync(dump, { recursive: true });
-    const dev = (await run('hdiutil', ['attach', '-nomount', `ram://${RAM_MB * 2048}`])).trim().split(/\s/)[0];
+    const dev = (await run('/usr/bin/hdiutil', ['attach', '-nomount', `ram://${RAM_MB * 2048}`])).trim().split(/\s/)[0];
     if (!/^\/dev\/disk\d+$/.test(dev)) throw new Error('could not make a memory disk');
     fs.writeFileSync(devFile, dev);
     const name = 'RetroDen' + process.pid;
     await run('/sbin/newfs_apfs', ['-v', name, dev]);
     let vol = null;
-    for (let i = 0; i < 20 && !vol; i++) { vol = (await run('diskutil', ['list'])).split('\n').find((l) => l.includes(name))?.trim().split(/\s+/).pop(); if (!vol) await sleep(150); }
+    for (let i = 0; i < 20 && !vol; i++) { vol = (await run('/usr/sbin/diskutil', ['list'])).split('\n').find((l) => l.includes(name))?.trim().split(/\s+/).pop(); if (!vol) await sleep(150); }
     if (!vol) throw new Error('could not set up the memory disk');
-    await run('diskutil', ['mount', 'nobrowse', '-mountPoint', dump, vol]);
+    await run('/usr/sbin/diskutil', ['mount', 'nobrowse', '-mountPoint', dump, vol]);
     for (const d of ['Frames', 'Audio']) fs.mkdirSync(path.join(dump, d), { recursive: true });
   }
   function leftovers() { // a game still running because an earlier helper was killed: only ours, never your own Dolphin
     let pid = 0; try { pid = +fs.readFileSync(pidFile, 'utf8'); } catch {}
-    if (pid > 1 && String(spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout).includes(`-u ${user} -b`)) try { process.kill(pid, 'SIGKILL'); } catch {}
+    if (pid > 1 && String(spawnSync('/bin/ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout).includes(`-u ${user} -b`)) try { process.kill(pid, 'SIGKILL'); } catch {}
     try { fs.unlinkSync(pidFile); } catch {}
     ejectSync();
   }
   function ejectSync() {
     let dev; try { dev = fs.readFileSync(devFile, 'utf8').trim(); } catch { return; }
     // only ever a memory disk, and only the one mounted here
-    if (/^\/dev\/disk\d+$/.test(dev) && String(spawnSync('hdiutil', ['info'], { encoding: 'utf8' }).stdout).split('================').some((b) => b.includes('ram://') && new RegExp(`^${dev}\\s`, 'm').test(b))) {
-      spawnSync('umount', ['-f', dump], { stdio: 'ignore' });
-      spawnSync('hdiutil', ['detach', dev, '-force'], { stdio: 'ignore' });
+    if (/^\/dev\/disk\d+$/.test(dev) && String(spawnSync('/usr/bin/hdiutil', ['info'], { encoding: 'utf8' }).stdout).split('================').some((b) => b.includes('ram://') && new RegExp(`^${dev}\\s`, 'm').test(b))) {
+      spawnSync('/sbin/umount', ['-f', dump], { stdio: 'ignore' });
+      spawnSync('/usr/bin/hdiutil', ['detach', dev, '-force'], { stdio: 'ignore' });
     }
     try { fs.unlinkSync(devFile); } catch {}
   }
@@ -91,7 +91,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     fs.mkdirSync(path.join(user, 'Config'), { recursive: true }); fs.mkdirSync(path.join(user, 'Pipes'), { recursive: true });
     for (const k in INI) fs.writeFileSync(path.join(user, 'Config', k + '.ini'), INI[k]);
     const fifo = path.join(user, 'Pipes', 'gun');
-    if (!fs.existsSync(fifo)) await run('mkfifo', [fifo]);
+    if (!fs.existsSync(fifo)) await run('/usr/bin/mkfifo', [fifo]);
     const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, hold: 0, down: false, timers: [], dead: false };
     try {
       await ramDisk();
@@ -99,7 +99,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
       const p = g.proc = spawn(bin(), ['-u', user, '-b', '-e', rom], { stdio: 'ignore' });
       fs.writeFileSync(pidFile, String(p.pid || ''));
       p.on('error', () => ended(g)); p.on('exit', () => { g.proc = null; ended(g); });
-      spawn('caffeinate', ['-d', '-i', '-w', String(p.pid)], { stdio: 'ignore' }).on('error', () => {}); // the Mac's screen must stay on, or Dolphin stops drawing
+      spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(p.pid)], { stdio: 'ignore' }).on('error', () => {}); // the Mac's screen must stay on, or Dolphin stops drawing
     } catch (e) { game = g; await shut(g); throw fail('Could not start the game: ' + e.message, 500); }
     game = g; aim(g, 0.5, 0.5);
     const every = (ms, f) => g.timers.push(setInterval(() => { if (!g.dead) try { f(); } catch (e) { if (!g.err) { g.err = true; log('[retroden] wii: ' + (e.message || e)); } } }, ms));
