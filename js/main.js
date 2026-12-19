@@ -259,7 +259,7 @@ function createTV(model, key) {
   tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
   m.group.add(tv.light); tv.light.userData.tvGlow = true; tv.light.visible = !lite;
   tv.jacks = HW.addJacks(tv, model); tv.inputs = tv.jacks.map(() => null);
-  tv.scale = 1; tv.baseSize = new THREE.Box3().setFromObject(m.group).getSize(new THREE.Vector3());
+  tv.scale = 1; { const b = new THREE.Box3().setFromObject(m.group); tv.baseSize = b.getSize(new THREE.Vector3()); tv.baseMax = b.max.clone(); }
   tvs.push(tv);
   return registerItem(tv);
 }
@@ -646,6 +646,28 @@ function putOnTV(modem, tv) {
   const c = _mb.getCenter(new THREE.Vector3());
   at(modem.group, c.x, _mb.max.y, c.z, tv.group.rotation.y); modem.group.updateMatrixWorld(true);
 }
+// On a TV taller than about chest height a modem in the middle of the top is out of sight behind the front edge,
+// so there it stands right at the front, over the screen.
+const _md = new THREE.Vector3(), _mr = new THREE.Raycaster();
+function modemToFront(modem, tv) {
+  const s = tv.scale, top = tv.baseMax.y * s + tv.group.position.y;
+  if (top < 1.3) return;
+  tv.group.updateMatrixWorld(true);
+  const body = []; tv.group.traverse((o) => { if (o.isMesh && o.visible) body.push(o); });
+  const p = tv.group.worldToLocal(modem.group.getWorldPosition(new THREE.Vector3()));
+  const lim = Math.max(0, tv.baseSize.x / 2 - 0.14 / s); p.x = Math.max(-lim, Math.min(lim, p.x));
+  const spots = [];
+  for (let z = tv.baseMax.z; z > -tv.baseMax.z; z -= 0.01 / s) {
+    _mr.set(_md.set(p.x, tv.baseMax.y + 0.1, z).applyMatrix4(tv.group.matrixWorld), new THREE.Vector3(0, -1, 0));
+    const hit = _mr.intersectObjects(body, false)[0];
+    if (hit) spots.push([z, hit.point.y]);
+  }
+  const high = Math.max(...spots.map((q) => q[1]));
+  const spot = spots.find((q) => q[1] > high - 0.006); // the first spot behind any rounded edge
+  if (!spot || high < top - 0.1 * s) return;
+  const c = tv.group.localToWorld(new THREE.Vector3(p.x, 0, spot[0] - 0.085 / s));
+  at(modem.group, c.x, high, c.z, tv.group.rotation.y); modem.group.updateMatrixWorld(true);
+}
 function webAvailable() {
   if (!helper.mac) {
     if (GD.inApp() || /OculusBrowser|Quest|Android/i.test(navigator.userAgent))
@@ -699,7 +721,7 @@ async function hangUp(modem) {
 function updateModems(now, camPos) {
   for (const md of modems) {
     const ride = tvs.find((tv) => md.group.parent === tv.group);
-    if (ride) { if (ride.held) continue; scene.attach(md.group); md.group.rotation.set(0, md.group.rotation.y, 0); rebuildTargets(); markDirty(); } // its TV was put down
+    if (ride) { if (ride.held) continue; scene.attach(md.group); md.group.rotation.set(0, md.group.rotation.y, 0); modemToFront(md, ride); rebuildTargets(); markDirty(); } // its TV was put down
     // a modem that's moved off its TV hangs up
     if (md.state !== 'idle' && !md.held && tvUnder(md) !== md.tv) hangUp(md);
     const blink = (hz) => Math.sin(now / 1000 * hz * 6.283) > 0;
@@ -1645,6 +1667,7 @@ async function buildWorld() {
     if (items.some((i) => i.key === key) || saved.has(key)) continue;
     putOnTV(createModem(key), tv);
   }
+  for (const md of modems) { const tv = tvUnder(md); if (tv) modemToFront(md, tv); }
   for (const tv of tvs) {
     let src = tv._savedSource;
     if (src && tv._savedName) {
