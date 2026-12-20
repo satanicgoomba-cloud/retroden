@@ -101,12 +101,12 @@ export class StreamedGame {
     if (last && e[0] === 'aim' && last[0] === 'aim') this._ev.pop(); // only the newest aim, but never past a shot
     if (this._ev.length < 90) this._ev.push(e); this._flush();
   }
-  get _idle() { return this.player && this.api === 'wii'; } // one Wii Remote: player 2 watches
-  aim(x, y, pull) { if (this._idle) return; this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4), this.player]); if (!!pull !== !!this._pull) { this._pull = !!pull; this._push(['pull', pull ? 1 : 0, this.player]); } }
-  aimOff() { if (this._off || this._idle) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0, this.player]); } this._push(['off', this.player]);
+  aim(x, y, pull) { this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4), this.player]); if (!!pull !== !!this._pull) { this._pull = !!pull; this._push(['pull', pull ? 1 : 0, this.player]); } }
+  aimOff() { if (this._off) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0, this.player]); } this._push(['off', this.player]);
     if (this.reload !== null) { this.input(this.reload, 1); setTimeout(() => this.input(this.reload, 0), 120); } }
-  input(index, value, player = 0) { if (this._dead || index > 15 || (player && this.api === 'wii') || this._idle) return; // one Wii Remote
-    const p = Math.min(3, player + this.player), press = (i, v) => this._push(['btn', i, v ? 1 : 0, p]);
+  input(index, value, player = 0) { if (this._dead || index > 15) return;
+    const p = Math.min(3, player + this.player); if (p > 1 && this.api === 'wii') return; // two Wii Remotes
+    const press = (i, v) => this._push(['btn', i, v ? 1 : 0, p]);
     if (this.api === 'arcade' && index === 3) { if (value) coinsAndStart(press); return; }
     press(index, value); }
   reset() { if (this.api === 'arcade') this._push(['reset']); } saveState() {} loadState() {}

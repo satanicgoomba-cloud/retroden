@@ -15,7 +15,7 @@ const { createWii } = require('./wii');
 const { createArcade } = require('./arcade');
 const { createParty } = require('./party');
 
-const VERSION = '1.9.0';
+const VERSION = '1.10.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');

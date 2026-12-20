@@ -22,12 +22,12 @@ const BUTTONS = { 8: 'A', 3: 'A', 0: 'X', 9: 'Y', 1: 'START', 2: 'START', 10: 'Z
 const X = '(0.5 + (`Axis MAIN X +` - `Axis MAIN X -`) * 0.5)', Y = '(0.5 + (`Axis MAIN Y +` - `Axis MAIN Y -`) * 0.5)';
 const SEEN = '(1 - `Button L`) * 0.1'; // the remote's camera sees nothing while you point away from the TV
 const INI = {
-  Dolphin: `[Analytics]\nPermissionAsked = True\nEnabled = False\n[AutoUpdate]\nUpdateTrack =\n[Core]\nWiimoteSource0 = 1\n[Interface]\nConfirmStop = False\nSkipNKitWarning = True\nUsePanicHandlers = False\nPauseOnFocusLost = False\n[Input]\nBackgroundInput = True\n[DSP]\nVolume = 0\nDumpAudio = True\nDumpAudioSilent = True\n[Movie]\nDumpFrames = True\nDumpFramesSilent = True\n[Display]\nRenderWindowWidth = 640\nRenderWindowHeight = 512\nRenderToMain = False\nFullscreen = False\n`,
+  Dolphin: `[Analytics]\nPermissionAsked = True\nEnabled = False\n[AutoUpdate]\nUpdateTrack =\n[Core]\nWiimoteSource0 = 1\nWiimoteSource1 = 1\n[Interface]\nConfirmStop = False\nSkipNKitWarning = True\nUsePanicHandlers = False\nPauseOnFocusLost = False\n[Input]\nBackgroundInput = True\n[DSP]\nVolume = 0\nDumpAudio = True\nDumpAudioSilent = True\n[Movie]\nDumpFrames = True\nDumpFramesSilent = True\n[Display]\nRenderWindowWidth = 640\nRenderWindowHeight = 512\nRenderToMain = False\nFullscreen = False\n`,
   GFX: '[Settings]\nInternalResolution = 1\nDumpFramesAsImages = True\nPNGCompressionLevel = 0\nShowFPS = False\n', // level 0: anything higher slows the game down
-  WiimoteNew: ['[Wiimote1]', 'Device = Pipe/0/gun', 'Source = 1', 'Buttons/A = `Button A`', 'Buttons/B = `Button B`', 'Buttons/1 = `Button X`', 'Buttons/2 = `Button Y`', 'Buttons/+ = `Button START`', 'Buttons/- = `Button Z`',
+  WiimoteNew: ['gun', 'gun2'].map((pipe, i) => [`[Wiimote${i + 1}]`, `Device = Pipe/0/${pipe}`, 'Source = 1', 'Buttons/A = `Button A`', 'Buttons/B = `Button B`', 'Buttons/1 = `Button X`', 'Buttons/2 = `Button Y`', 'Buttons/+ = `Button START`', 'Buttons/- = `Button Z`',
     ...['Up', 'Down', 'Left', 'Right'].map((d) => `D-Pad/${d} = \`Button D_${d.toUpperCase()}\``),
     'IRPassthrough/Enabled = True', `IRPassthrough/Object 1 X = ${X} - 0.1`, `IRPassthrough/Object 1 Y = ${Y}`, `IRPassthrough/Object 1 Size = ${SEEN}`,
-    `IRPassthrough/Object 2 X = ${X} + 0.1`, `IRPassthrough/Object 2 Y = ${Y}`, `IRPassthrough/Object 2 Size = ${SEEN}`].join('\n') + '\n',
+    `IRPassthrough/Object 2 X = ${X} + 0.1`, `IRPassthrough/Object 2 Y = ${Y}`, `IRPassthrough/Object 2 Size = ${SEEN}`].join('\n') + '\n').join(''),
 };
 // Where the remote's camera sees the sensor bar when you aim at x, y of the picture (0…1). Measured in House of the Dead.
 const camera = (x, y) => [0.5 - (x * 640 - 319) / 1445, 0.5 + (y * 512 - 140) / 865];
@@ -91,18 +91,18 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     await shut(game);
     fs.mkdirSync(path.join(user, 'Config'), { recursive: true }); fs.mkdirSync(path.join(user, 'Pipes'), { recursive: true });
     for (const k in INI) fs.writeFileSync(path.join(user, 'Config', k + '.ini'), INI[k]);
-    const fifo = path.join(user, 'Pipes', 'gun');
-    if (!fs.existsSync(fifo)) await run('/usr/bin/mkfifo', [fifo]);
-    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, hold: 0, down: false, timers: [], dead: false, watchers: createWatchers() };
+    const fifos = ['gun', 'gun2'].map((n) => path.join(user, 'Pipes', n)); // one per player
+    for (const f of fifos) if (!fs.existsSync(f)) await run('/usr/bin/mkfifo', [f]);
+    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, guns: [], timers: [], dead: false, watchers: createWatchers({ onLeave: () => { if (!g.dead) letGo(g, 1); } }) };
     try {
       await ramDisk();
-      g.pipe = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      for (const f of fifos) g.guns.push({ pipe: fs.openSync(f, fs.constants.O_RDWR | fs.constants.O_NONBLOCK), hold: 0, down: false, downAt: 0 });
       const p = g.proc = spawn(bin(), ['-u', user, '-b', '-e', rom], { stdio: 'ignore' });
       fs.writeFileSync(pidFile, String(p.pid || ''));
       p.on('error', () => ended(g)); p.on('exit', () => { g.proc = null; ended(g); });
       spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(p.pid)], { stdio: 'ignore' }).on('error', () => {}); // the Mac's screen must stay on, or Dolphin stops drawing
     } catch (e) { game = g; await shut(g); throw fail('Could not start the game: ' + e.message, 500); }
-    game = g; aim(g, 0.5, 0.5);
+    game = g; aim(g, 0, 0.5, 0.5); aim(g, 1, 0.5, 0.5); send(g, 1, 'PRESS L'); // player 2 points nowhere until somebody joins
     const every = (ms, f) => g.timers.push(setInterval(() => { if (!g.dead) try { f(); } catch (e) { if (!g.err) { g.err = true; log('[retroden] wii: ' + (e.message || e)); } } }, ms));
     every(2, () => frames(g)); every(8, () => sound(g)); every(1000, () => tidy(g));
     log('[retroden] Wii game started for the headset');
@@ -113,11 +113,11 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     if (!g || g.dead) return;
     g.dead = true; if (game === g) game = null;
     for (const t of g.timers) clearInterval(t);
-    clearTimeout(g.hold);
+    for (const n of g.guns) clearTimeout(n.hold);
     try { g.res?.end(); } catch {} g.watchers.end();
     g.enc?.ff.kill('SIGKILL');
     if (g.proc) { const p = g.proc, gone = new Promise((r) => p.on('exit', r)); p.kill(); if (!(await Promise.race([gone.then(() => true), sleep(4000)]))) { p.kill('SIGKILL'); await Promise.race([gone, sleep(1000)]); } }
-    if (g.pipe !== undefined) try { fs.closeSync(g.pipe); } catch {}
+    for (const n of g.guns) try { fs.closeSync(n.pipe); } catch {}
     ejectSync();
     log('[retroden] Wii game stopped');
   }
@@ -182,7 +182,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
   function need(id) { if (!game || game.dead || game.id !== id) throw fail('That game is not running', 404); return game; }
   function stream(id, req, res, view) {
     const g = need(id);
-    if (view) { // the other player watches: there is one Wii Remote
+    if (view) { // player 2
       g.watchers.add(view, res, g.seq); req.socket.setNoDelay(true);
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
       return say(g, { hello: true });
@@ -191,26 +191,27 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     req.socket.setNoDelay(true);
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
     g.res = res; g.ack = g.seq; g.seen = Date.now(); say(g, { hello: true });
-    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) { trigger(g, false); send(g, 'PRESS L'); } } });
+    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) letGo(g, 0); } });
   }
 
-  // ---------- aim and buttons in
-  function send(g, ...lines) { try { fs.writeSync(g.pipe, lines.join('\n') + '\n'); } catch (e) { if (e.code !== 'EAGAIN') throw e; } }
-  function aim(g, x, y) { const c = camera(x, y).map((v) => Math.max(0, Math.min(1, v)).toFixed(4)); send(g, 'RELEASE L', `SET MAIN ${c[0]} ${c[1]}`); }
-  function trigger(g, on) { // held for at least 3 frames, or the game can miss it
-    if (on) { clearTimeout(g.hold); g.hold = 0; if (!g.down) { g.down = true; g.downAt = Date.now(); send(g, 'PRESS B'); } }
-    else if (g.down && !g.hold) g.hold = setTimeout(() => { g.hold = 0; g.down = false; if (!g.dead) send(g, 'RELEASE B'); }, Math.max(0, g.downAt + 55 - Date.now()));
+  // ---------- aim and buttons in. Player 0 started the game, player 1 joined it; each has a Wii Remote.
+  const letGo = (g, p) => { trigger(g, p, false); send(g, p, ...new Set(Object.values(BUTTONS).map((b) => 'RELEASE ' + b)), 'PRESS L'); };
+  function send(g, p, ...lines) { const n = g.guns[p]; if (n) try { fs.writeSync(n.pipe, lines.join('\n') + '\n'); } catch (e) { if (e.code !== 'EAGAIN') throw e; } }
+  function aim(g, p, x, y) { const c = camera(x, y).map((v) => Math.max(0, Math.min(1, v)).toFixed(4)); send(g, p, 'RELEASE L', `SET MAIN ${c[0]} ${c[1]}`); }
+  function trigger(g, p, on) { // held for at least 3 frames, or the game can miss it
+    const n = g.guns[p]; if (!n) return;
+    if (on) { clearTimeout(n.hold); n.hold = 0; if (!n.down) { n.down = true; n.downAt = Date.now(); send(g, p, 'PRESS B'); } }
+    else if (n.down && !n.hold) n.hold = setTimeout(() => { n.hold = 0; n.down = false; if (!g.dead) send(g, p, 'RELEASE B'); }, Math.max(0, n.downAt + 55 - Date.now()));
   }
   function input({ id, ack, ev, view }) {
     const g = need(id);
-    if (view) { g.watchers.ack(view, ack); return { ok: true }; }
-    if (Number.isInteger(ack) && ack > g.ack && ack <= g.seq) g.ack = ack;
+    if (view) g.watchers.ack(view, ack); else if (Number.isInteger(ack) && ack > g.ack && ack <= g.seq) g.ack = ack;
     for (const e of (Array.isArray(ev) ? ev : []).slice(0, 100)) {
       if (!Array.isArray(e)) continue;
-      if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) aim(g, e[1], e[2]);
-      else if (e[0] === 'off') send(g, 'PRESS L');
-      else if (e[0] === 'pull') trigger(g, !!e[1]);
-      else if (e[0] === 'btn' && Object.hasOwn(BUTTONS, e[1])) send(g, (e[2] ? 'PRESS ' : 'RELEASE ') + BUTTONS[e[1]]);
+      if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) aim(g, e[3] === 1 ? 1 : 0, e[1], e[2]);
+      else if (e[0] === 'off') send(g, e[1] === 1 ? 1 : 0, 'PRESS L');
+      else if (e[0] === 'pull') trigger(g, e[2] === 1 ? 1 : 0, !!e[1]);
+      else if (e[0] === 'btn' && Object.hasOwn(BUTTONS, e[1])) send(g, e[3] === 1 ? 1 : 0, (e[2] ? 'PRESS ' : 'RELEASE ') + BUTTONS[e[1]]);
     }
     return { ok: true };
   }

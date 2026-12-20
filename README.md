@@ -66,7 +66,7 @@ Arcade games the browser's emulator doesn't have yet (Sega Model 2 such as The H
 A second headset (or computer) opens the same Wi-Fi address, enters the same 6-digit code, and picks **Join …** on the start screen or in the VR menu's Room tab. You see each other, and whatever one of you moves, plugs in or switches on changes for both. Whoever starts a game is player 1; the other sits down at the same TV, or just points a gun at it, and is player 2. Both need helper 1.9 or later.
 
 - Browser games run on player 1's device, which sends the picture and sound through the Mac (`js/share.js`, `helper/party.js`). Arcade light gun games run on the Mac while two of you play, because the browser's emulator has only one pointer.
-- Wii games: player 2 watches, there is one Wii Remote.
+- Wii light gun games: each player has their own Wii Remote in Dolphin. In The House of the Dead, player 2 joins with Start (right stick click).
 - Not shared: web TVs, records playing, voice. The room stays the first player's; nothing is saved to the guest's.
 
 ## Sitting down and the TV remote
