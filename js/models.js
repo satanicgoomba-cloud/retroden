@@ -22,7 +22,32 @@ export function canvasTex(w, h, draw, key, repeat) {
 
 function rng(seed) { let s = seed >>> 0 || 1; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
 
-export function woodTex(base = '#6b4325', dark = '#3d2412', key = 'wood', repeat) {
+// Real wood grain, coloured to suit. Drawn lines stand in until the picture has arrived (or if it never does).
+const grains = {};
+const hex = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+function grain(file) {
+  return grains[file] ||= new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = new URL(`../assets/${file}.jpg`, import.meta.url).href; }).then((img) => {
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height).data, v = new Float32Array(c.width * c.height); let m = 0, q = 0;
+    for (let i = 0; i < v.length; i++) { v[i] = d[i * 4]; m += v[i]; q += v[i] * v[i]; }
+    m /= v.length; const sd = Math.sqrt(q / v.length - m * m) || 1;
+    for (let i = 0; i < v.length; i++) v[i] = Math.max(-2.5, Math.min(2, (v[i] - m) / sd));
+    return { v, w: c.width, h: c.height };
+  });
+}
+async function realWood(t, base, dark, file) {
+  let k; try { k = await grain(file); } catch { return; }
+  const c = document.createElement('canvas'); c.width = k.w; c.height = k.h; const g = c.getContext('2d'), im = g.createImageData(k.w, k.h), B = hex(base), D = hex(dark);
+  for (let i = 0; i < k.v.length; i++) { const f = k.v[i] * 0.38; for (let j = 0; j < 3; j++) im.data[i * 4 + j] = B[j] + (B[j] - D[j]) * f; im.data[i * 4 + 3] = 255; }
+  g.putImageData(im, 0, 0); t.dispose(); t.image = c; t.needsUpdate = true; // (dispose: the size may have changed)
+}
+const woods = new Set();
+export function woodTex(base = '#6b4325', dark = '#3d2412', key = 'wood', repeat, file = 'grain') {
+  const t = drawnWood(base, dark, key, repeat);
+  if (!woods.has(t)) { woods.add(t); t.wrapS = t.wrapT = THREE.RepeatWrapping; realWood(t, base, dark, file); }
+  return t;
+}
+function drawnWood(base, dark, key, repeat) {
   return canvasTex(512, 512, (g, w, h) => {
     g.fillStyle = base; g.fillRect(0, 0, w, h);
     const r = rng(key.length * 77 + 3);
@@ -747,7 +772,7 @@ export function makeRoom(custom = {}, style = null) {
   const S = style || {};
   const g = new THREE.Group();
   const W = 8, D = 7, H = 2.8;
-  const floorTex = custom.floor || woodTex('#7a5233', '#3d2715', 'floor', [6, 6]);
+  const floorTex = custom.floor || woodTex('#8a5c38', '#3d2715', 'floor', [4, 3.5], 'planks');
   if (custom.floor) { floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping; floorTex.repeat.set(4, 4); }
   const wallTex = custom.wallpaper || canvasTex(256, 256, (c, w, h) => {
     c.fillStyle = '#3d4a5c'; c.fillRect(0, 0, w, h);

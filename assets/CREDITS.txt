@@ -1,0 +1,3 @@
+Wood pictures in this folder are made from Poly Haven textures (polyhaven.com), released as CC0 (public domain):
+- grain.jpg: Oak Veneer 01
+- planks.jpg: Laminate Floor 02
