@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
+const { createWatchers } = require('./watchers');
 
 const GRACE_MS = 30000; // the game stops when nobody has watched it for this long
 const MAX_BEHIND = 8;   // frames on their way to the headset before new ones are skipped
@@ -39,7 +40,7 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     await shut(game);
     for (const d of ['system', 'saves']) fs.mkdirSync(path.join(dir, d), { recursive: true });
     const bin = await host().catch((e) => { throw e.code ? e : fail('Could not build the arcade player: ' + e.message, 500); });
-    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, seen: Date.now(), info: {}, dead: false, parts: [], have: 0 };
+    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, seen: Date.now(), info: {}, dead: false, parts: [], have: 0, watchers: createWatchers({ onLeave: () => { if (!g.dead) letGo(g, 1); } }) };
     const p = g.proc = spawn(bin, [core, rom, path.join(dir, 'system'), path.join(dir, 'saves'), gun ? '1' : '0'], { stdio: ['pipe', 'pipe', 'ignore'] });
     game = g;
     p.stdin.on('error', () => {});
@@ -55,7 +56,7 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     if (!g || g.dead) return;
     g.dead = true; if (game === g) game = null;
     clearInterval(g.timer);
-    try { g.res?.end(); } catch {}
+    try { g.res?.end(); } catch {} g.watchers.end();
     if (g.proc) { // its input closing tells it to save and stop
       const p = g.proc, gone = new Promise((r) => p.on('exit', () => r(true))); p.stdin.end();
       if (!(await Promise.race([gone, new Promise((r) => setTimeout(r, 2500))]))) { p.kill('SIGKILL'); await Promise.race([gone, new Promise((r) => setTimeout(r, 1000))]); }
@@ -82,23 +83,30 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     const n = Buffer.alloc(4); n.writeUInt32LE(++g.seq, 0); put(g, 1, n, d);
   }
   function put(g, type, ...parts) {
-    const r = g.res; if (!r || r.destroyed) return;
     const head = Buffer.alloc(5); head[0] = type; head.writeUInt32LE(parts.reduce((n, b) => n + b.length, 0), 1);
+    g.watchers.put(head, type, g.seq, parts);
+    const r = g.res; if (!r || r.destroyed) return;
     r.cork(); r.write(head); for (const b of parts) r.write(b); r.uncork();
   }
   const say = (g, o) => put(g, 3, Buffer.from(JSON.stringify(o)));
   function need(id) { if (!game || game.dead || game.id !== id) throw fail('That game is not running', 404); return game; }
-  function stream(id, req, res) {
+  function stream(id, req, res, view) {
     const g = need(id);
+    if (view) { // player 2
+      g.watchers.add(view, res, g.seq); req.socket.setNoDelay(true);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+      return say(g, { hello: true, rate: g.info.rate, aspect: g.info.aspect });
+    }
     if (g.res) try { g.res.end(); } catch {}
     req.socket.setNoDelay(true);
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
     g.res = res; g.ack = g.seq; g.seen = Date.now();
     say(g, { hello: true, rate: g.info.rate, aspect: g.info.aspect });
-    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) for (let p = 0; p < 4; p++) for (let i = 0; i < 16; i++) send(g, `btn ${p} ${i} 0`); } });
+    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) letGo(g, 0); } });
   }
 
-  // ---------- aim and buttons in
+  // ---------- aim and buttons in. Player 0 started the game, player 1 joined it.
+  const letGo = (g, p) => { for (let i = 0; i < 16; i++) send(g, `btn ${p} ${i} 0`); send(g, `off ${p}`); };
   const send = (g, line) => { if (g.proc?.stdin.writable) g.proc.stdin.write(line + '\n'); };
   const held = new Map(); // 'player button' → when it went down, or the timer letting it go
   function button(g, p, i, on) { // held for at least 3 frames, or the game can miss it
@@ -106,14 +114,15 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     if (on) { clearTimeout(was?.up); held.set(k, { at: Date.now() }); send(g, `btn ${k} 1`); }
     else if (was && !was.up) was.up = setTimeout(() => { held.delete(k); send(g, `btn ${k} 0`); }, Math.max(0, was.at + 55 - Date.now()));
   }
-  function input({ id, ack, ev }) {
+  function input({ id, ack, ev, view }) {
     const g = need(id);
-    if (Number.isInteger(ack) && ack > g.ack && ack <= g.seq) g.ack = ack;
+    if (view) g.watchers.ack(view, ack); else if (Number.isInteger(ack) && ack > g.ack && ack <= g.seq) g.ack = ack;
     for (const e of (Array.isArray(ev) ? ev : []).slice(0, 100)) {
       if (!Array.isArray(e)) continue;
-      if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) send(g, `aim ${e[1].toFixed(4)} ${e[2].toFixed(4)}`);
-      else if (e[0] === 'off') send(g, 'off');
-      else if (e[0] === 'pull') button(g, 0, 0, !!e[1]);
+      if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) send(g, `aim ${e[3] === 1 ? 1 : 0} ${e[1].toFixed(4)} ${e[2].toFixed(4)}`);
+      else if (e[0] === 'off') send(g, `off ${e[1] === 1 ? 1 : 0}`);
+      else if (e[0] === 'pull') button(g, e[2] === 1 ? 1 : 0, 0, !!e[1]);
+      else if (e[0] === 'reset') send(g, 'reset');
       else if (e[0] === 'btn' && Number.isInteger(e[1]) && e[1] >= 0 && e[1] < 16 && [0, 1, 2, 3].includes(e[3] || 0)) button(g, e[3] || 0, e[1], !!e[2]);
     }
     return { ok: true };

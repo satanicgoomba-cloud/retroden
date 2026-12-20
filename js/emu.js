@@ -1,5 +1,6 @@
 // Runs libretro cores in hidden same-origin iframes and turns their output into textures.
 import * as THREE from 'three';
+import { coinsAndStart } from './streamed.js';
 
 const instances = new Map();
 let seq = 0;
@@ -25,7 +26,7 @@ window.addEventListener('message', (e) => {
 });
 
 export class EmuInstance {
-  constructor({ core, romUrl, name, gun, ext, rom, extra, reload, onExit, onStart, onToast }) {
+  constructor({ core, romUrl, name, gun, ext, rom, extra, reload, oldSave, onExit, onStart, onToast }) {
     this.gun = gun || '';
     this.id = 'emu' + ++seq;
     this.onExit = onExit; this.onStart = onStart; this.onToast = onToast;
@@ -34,9 +35,11 @@ export class EmuInstance {
     f.className = 'emu-frame';
     f.allow = 'autoplay; gamepad; fullscreen';
     f.src = `emu.html?id=${this.id}&core=${encodeURIComponent(core)}&rom=${encodeURIComponent(romUrl)}&name=${encodeURIComponent(name)}${gun ? `&gun=${gun}&ext=${encodeURIComponent(ext || '')}` : ''}`;
+    if (oldSave) f.src += '&oldsave=1';
+    this.arcade = !!rom;
     // arcade: the zip must keep its own name, and its BIOS and parent zips go in beside it
     if (rom) f.src += `&file=${encodeURIComponent(rom)}&extra=${encodeURIComponent(JSON.stringify(extra || []))}`;
-    if (gun === 'arcade') { this.tip = 'Trigger shoots · left stick click: coin · right stick click: Start'; this.aimOff = () => { if (this._off) return; this._off = true; this.send({ type: 'gun', off: true, reload: !!reload }); }; }
+    if (gun === 'arcade') { this.tip = 'Trigger shoots · right stick click: coins and Start'; this.aimOff = () => { if (this._off) return; this._off = true; this.send({ type: 'gun', off: true, reload: !!reload }); }; }
     document.getElementById('emu-host').appendChild(f);
     this.frame = f;
     instances.set(this.id, this);
@@ -87,7 +90,13 @@ export class EmuInstance {
     this.texture.needsUpdate = true;
   }
   send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
-  input(index, value, player = 0) { this.send({ type: 'input', index, value, player }); }
+  input(index, value, player = 0) {
+    const press = (i, v) => this.send({ type: 'input', index: i, value: v, player });
+    if (this.arcade && index === 3) { if (value) coinsAndStart(press); return; }
+    press(index, value);
+  }
+  /** The game's sound for the other player: f(rate, samples), or null to stop. */
+  tap(f) { try { return !!this.frame.contentWindow.__tap(f); } catch { return false; } }
   /** Light gun: aim at x, y of the picture (0…1 from the top left), trigger pulled or not. */
   aim(x, y, pull) { this._off = false; this.send({ type: 'gun', x, y, pull: !!pull }); }
   reset() { this.send({ type: 'reset' }); }
@@ -120,7 +129,7 @@ export class EmuInstance {
   setVolume(v) {
     if (Math.abs((this._vol ?? -1) - v) < 0.02) return;
     this._vol = v;
-    try { this.emulator?.setVolume(v); } catch {}
+    try { if (!this.frame.contentWindow.__volume(v)) this._vol = -1; } catch {}
   }
   pause(p) { try { const e = this.emulator; if (!e) return; p ? e.pause?.() : e.play?.(); } catch {} }
   destroy() {

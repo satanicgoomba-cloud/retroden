@@ -3,16 +3,21 @@
 // its picture is a texture for the TV, its sound plays in the room, and aim and buttons go back to the Mac.
 import * as THREE from 'three';
 
+/** Start on an arcade game: two coins go in first. Extra coins never hurt, and most games start with one or two. */
+export function coinsAndStart(press) {
+  for (const [ms, i, v] of [[0, 2, 1], [100, 2, 0], [320, 2, 1], [420, 2, 0], [700, 3, 1], [840, 3, 0]]) setTimeout(() => press(i, v), ms);
+}
 const WII_TIP = 'Trigger shoots · point off the screen to reload · A: OK · B: skip';
 export class StreamedGame {
-  /** api: 'wii' or 'arcade'. reload: the pad button that reloads, pressed when you point off the screen. */
-  constructor({ helper, file, api = 'wii', gun = 'wii', tip = WII_TIP, reload = null, onStart, onEnd }) {
-    Object.assign(this, { helper, api, onStart, onEnd, gun, tip, reload, rate: 32000, aspect: api === 'wii' ? 1.25 : 4 / 3, texture: null, canvas: null, frames: 0 });
+  /** api: 'wii' or 'arcade'. reload: the pad button that reloads, pressed when you point off the screen.
+   *  watch: the id of a game the other player started; you're player 2 in it. */
+  constructor({ helper, file, api = 'wii', gun = 'wii', tip = WII_TIP, reload = null, watch = null, no = 0, send = null, onStart, onEnd }) {
+    Object.assign(this, { watch, no, send, player: watch ? 1 : 0, view: watch ? crypto.getRandomValues(new Uint32Array(3)).join('-') : '', helper, api, onStart, onEnd, gun, tip, reload, rate: 32000, aspect: api === 'wii' ? 1.25 : 4 / 3, texture: null, canvas: null, frames: 0 });
     this._ev = []; this._ack = 0; this._run(file);
   }
   async _run(file) {
     try {
-      const r = await this.helper.post(`/api/${this.api}/open`, { file, gun: !!this.gun });
+      const r = this.watch ? { ok: true, id: this.watch } : await this.helper.post(`/api/${this.api}/open`, { file, gun: !!this.gun });
       if (!r.ok) throw new Error(r.error || 'The Mac could not start the game');
       this.id = r.id;
       if (this._dead) return this._close();
@@ -26,7 +31,7 @@ export class StreamedGame {
   }
   async _read() {
     this._abort = new AbortController();
-    const r = await fetch(`${this.helper.base}/api/${this.api}/stream?id=${this.id}`, { signal: this._abort.signal, cache: 'no-store' });
+    const r = await fetch(`${this.helper.base}/api/${this.api}/stream?id=${this.id}${this.view && '&view=' + this.view}`, { signal: this._abort.signal, cache: 'no-store' });
     if (!r.ok) throw Object.assign(new Error('stream ' + r.status), { gone: r.status === 404 });
     const rd = r.body.getReader(), head = new Uint8Array(5); let got = 0, body = null, at = 0;
     for (;;) {
@@ -88,7 +93,7 @@ export class StreamedGame {
   async _flush() {
     if (this._sending || !this.id || this._dead) return; this._sending = true;
     const ev = this._ev; this._ev = []; const ack = this._ack;
-    try { await this.helper.post(`/api/${this.api}/input`, { id: this.id, ack, ev }); } catch { /* the stream notices a lost connection */ }
+    try { await this.helper.post(`/api/${this.api}/input`, { id: this.id, ack, ev, ...(this.view && { view: this.view }) }); } catch { /* the stream notices a lost connection */ }
     this._sending = false; if (this._ev.length || this._ack > ack) this._flush();
   }
   _push(e) {
@@ -96,18 +101,21 @@ export class StreamedGame {
     if (last && e[0] === 'aim' && last[0] === 'aim') this._ev.pop(); // only the newest aim, but never past a shot
     if (this._ev.length < 90) this._ev.push(e); this._flush();
   }
-  aim(x, y, pull) { this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4)]); if (!!pull !== !!this._pull) { this._pull = !!pull; this._push(['pull', pull ? 1 : 0]); } }
-  aimOff() { if (this._off) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0]); } this._push(['off']);
+  get _idle() { return this.player && this.api === 'wii'; } // one Wii Remote: player 2 watches
+  aim(x, y, pull) { if (this._idle) return; this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4), this.player]); if (!!pull !== !!this._pull) { this._pull = !!pull; this._push(['pull', pull ? 1 : 0, this.player]); } }
+  aimOff() { if (this._off || this._idle) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0, this.player]); } this._push(['off', this.player]);
     if (this.reload !== null) { this.input(this.reload, 1); setTimeout(() => this.input(this.reload, 0), 120); } }
-  input(index, value, player = 0) { if (this._dead || index > 15 || (player && this.api === 'wii')) return; // one Wii Remote
-    this._push(['btn', index, value ? 1 : 0, player]); }
-  reset() {} saveState() {} loadState() {}
+  input(index, value, player = 0) { if (this._dead || index > 15 || (player && this.api === 'wii') || this._idle) return; // one Wii Remote
+    const p = Math.min(3, player + this.player), press = (i, v) => this._push(['btn', i, v ? 1 : 0, p]);
+    if (this.api === 'arcade' && index === 3) { if (value) coinsAndStart(press); return; }
+    press(index, value); }
+  reset() { if (this.api === 'arcade') this._push(['reset']); } saveState() {} loadState() {}
   flush() { return Promise.resolve(); } // the Mac keeps its saves
   updateAspect() { return this.aspect; }
   setGamepad() {} setActive(on) { if (on) this.resumeAudio(); }
   resumeAudio() { this.audio?.resume().catch(() => {}); }
   setVolume(v) { this._vol = v; if (this._gain) this._gain.gain.value = v; }
   pause() {}
-  _close() { if (this.id) this.helper.post(`/api/${this.api}/close`, { id: this.id }).catch(() => {}); }
+  _close() { if (this.id && !this.watch) this.helper.post(`/api/${this.api}/close`, { id: this.id }).catch(() => {}); }
   destroy() { this._dead = true; this._abort?.abort(); this._close(); this.texture?.dispose(); this.audio?.close().catch(() => {}); }
 }

@@ -13,8 +13,9 @@ const { spawn, execFile, execFileSync } = require('child_process');
 const { createWeb } = require('./web.js');
 const { createWii } = require('./wii');
 const { createArcade } = require('./arcade');
+const { createParty } = require('./party');
 
-const VERSION = '1.8.0';
+const VERSION = '1.9.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -420,12 +421,14 @@ const wii = createWii({ stateDir: STATE_DIR, dolphinApp: () => config.dolphinApp
 // ---------- arcade games too new for the browser (helper/arcade.js) ----------
 const arcade = createArcade({ stateDir: STATE_DIR, corePath: () => { const f = path.join(config.coresDir, 'fbneo_libretro.dylib'); return fs.existsSync(f) ? f : null; }, findRom: (f) => safeJoin(config.gamesDir, f) });
 const streamers = { wii, arcade };
+// ---------- a second player in the room (helper/party.js) ----------
+const party = createParty();
 
 // ---------- self update ----------
 let startHead = null; // the commit this process is running, read before the first pull
 try { startHead = execFileSync('git', ['-C', REPO_DIR, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
 function selfUpdate() {
-  if (wii.running() || arcade.running()) return; // never in the middle of a game: the next check gets it
+  if (wii.running() || arcade.running() || party.busy()) return; // never in the middle of a game, or with two players in the room: the next check gets it
   if (!config.autoUpdate || !fs.existsSync(path.join(REPO_DIR, '.git'))) return;
   execFile('git', ['-C', REPO_DIR, 'pull', '--ff-only', '--quiet'], (err, stdout) => {
     if (err) return;
@@ -460,6 +463,13 @@ const CONFIG_CHECK = {
 };
 
 const server = http.createServer((req, res) => handle(req, res, false));
+server.on('upgrade', (req, socket, head) => upgrade(req, socket, head, false));
+function upgrade(req, socket, head, wifi) { // the two-player connection: the same checks as any other request
+  socket.on('error', () => {});
+  const o = req.headers.origin || '', ok = req.url === '/api/party' && (wifi ? wifiHostOk(req.headers.host) && o === 'https://' + req.headers.host && paired(req) : hostOk(req.headers.host) && originOk(o));
+  if (!ok) return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+  party.accept(req, socket, head, wifi);
+}
 async function handle(req, res, wifi) {
   const origin = req.headers.origin;
   if (wifi) {
@@ -492,7 +502,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade', 'party'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
@@ -530,8 +540,9 @@ async function handle(req, res, wifi) {
         try { return send(res, 200, await web[u.pathname.slice(9)](b)); }
         catch (e) { return send(res, e.code === 404 || e.code === 400 ? e.code : 500, { error: String(e.message || e) }); }
       }
+      case '/api/party': return send(res, 200, party.list());
       case '/api/wii/stream': case '/api/arcade/stream': // a game's picture and sound (helper/wii.js, helper/arcade.js)
-        try { return streamers[u.pathname.split('/')[2]].stream(u.searchParams.get('id'), req, res); } catch (e) { return send(res, e.code || 500, { error: String(e.message || e) }); }
+        try { return streamers[u.pathname.split('/')[2]].stream(u.searchParams.get('id'), req, res, u.searchParams.get('view')); } catch (e) { return send(res, e.code || 500, { error: String(e.message || e) }); }
       case '/api/wii/open': case '/api/wii/input': case '/api/wii/close': case '/api/arcade/open': case '/api/arcade/input': case '/api/arcade/close': { // a paired headset may start games from the games folder, nothing else
         if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
         const b = await readBody(req).catch(() => ({}));
@@ -609,6 +620,7 @@ function wifiStatus() {
 }
 function applyWifi() {
   if (!config.wifi) {
+    party.dropWifi();
     if (wifiServer) { wifiServer.close(); wifiServer.closeAllConnections?.(); wifiServer = null; console.log('[retroden] Quest over Wi-Fi off'); }
     if (config.wifiCode) { delete config.wifiCode; saveConfig(); } // a new code next time it's switched on
     wifiError = null; pairFails = 0; return;
@@ -617,6 +629,7 @@ function applyWifi() {
   try {
     wifiSecrets();
     const s = https.createServer(wifiCert(), (req, res) => handle(req, res, true));
+    s.on('upgrade', (req, socket, head) => upgrade(req, socket, head, true));
     s.on('error', (e) => { wifiError = String(e.message || e); console.error('[retroden] wifi:', wifiError); if (wifiServer === s) wifiServer = null; });
     s.listen(config.wifiPort, '0.0.0.0', () => { wifiError = null; console.log(`[retroden] Quest over Wi-Fi: ${wifiStatus().urls.join('  ')}  code ${config.wifiCode}`); });
     wifiServer = s;

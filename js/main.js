@@ -5,6 +5,8 @@ import * as HW from './hardware.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
 import { StreamedGame } from './streamed.js';
+import { PeerGame, createSender } from './share.js';
+import { createTogether, joinedRoom } from './together.js';
 import { createGamepads } from './gamepads.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
@@ -126,7 +128,8 @@ const HIDEABLE = ['couch', 'lamp', 'rug', 'posters', 'coffeeTable'];
 let hiddenTops = [];
 let L = layoutFor(null); // this room's floor plan (js/layouts.js)
 const rad = THREE.MathUtils.degToRad;
-const activeRoomStyle = () => (settings.roomStyle && HW.PKG.rooms.find((r) => r.id === settings.roomStyle)) || null;
+const bootRoom = joinedRoom(); // as a guest: the other player's room. Fixed for as long as this page shows it.
+const activeRoomStyle = () => { const id = bootRoom ?? settings.roomStyle; return (id && HW.PKG.rooms.find((r) => r.id === id)) || null; };
 async function buildRoom() {
   const custom = {};
   for (const f of customAssets.misc) {
@@ -936,6 +939,7 @@ function ejectCart(con, toHand = true) {
 const arcadeZips = new Map(); // every zip in the Arcade folder, BIOS files included: rom id → game
 async function powerConsole(con, on) {
   if (on === con.on) return;
+  con.theirs = null; // (switching off a game the other player started switches it off for them too: js/together.js)
   if (on && !con.cart) { toast('No game inserted — put a cartridge or disc in first.'); return; }
   con.on = on;
   con.m.led.material.emissiveIntensity = on ? 3 : 0;
@@ -953,7 +957,7 @@ async function powerConsole(con, on) {
       toast('The game won’t start! Take the cartridge out and blow in it (hold it, press E).', false, 7000);
       markDirty(); return;
     }
-    const api = cart.gun?.gun === 'wii' && helper.mac && g.file ? 'wii' : g.rom && ARC.needsMac(g.rom) && settings.emuMode !== 'native' ? 'arcade' : null;
+    const api = cart.gun?.gun === 'wii' && helper.mac && g.file ? 'wii' : g.rom && settings.emuMode !== 'native' && (ARC.needsMac(g.rom) || twoGuns(cart)) ? 'arcade' : null;
     const off = (why) => { toast(why, true, 9000); con.on = false; con.m.led.material.emissiveIntensity = 0; markDirty(); };
     if (api) { // the Mac runs it and sends the picture here
       const title = g.name.replace(/\s*[([].*$/, '');
@@ -961,11 +965,11 @@ async function powerConsole(con, on) {
       if (g.ext === '7z') return off('Arcade games have to be .zip files; this one is a .7z.');
       if (!(helper.status?.features || []).includes(api)) return off('Your helper is updating to support this game. It refreshes itself within 30 minutes; then reload the room.');
       if (api === 'arcade') { const { warn } = ARC.problem(g.rom, arcadeZips); if (warn) toast(warn, true, 9000); }
-      for (const o of items) if (o !== con && o.kind === 'console' && o.emu instanceof StreamedGame) await powerConsole(o, false); // one at a time
+      for (const o of items) if (o !== con && o.kind === 'console' && o.emu instanceof StreamedGame && !o.emu.peer) await powerConsole(o, false); // one at a time
       if (!con.on) return;
       toast(`Starting ${title} on the Mac…`, false, 5000);
       const gun = cart.gun, opts = api === 'wii' ? {} : { api, gun: gun?.gun || null, reload: gun?.reload ? 8 : null,
-        tip: gun ? `Trigger shoots${gun.reload ? ' · point off the screen to reload' : ''} · left stick click: coin · right stick click: Start` : 'Left stick click: coin · right stick click: Start' };
+        tip: gun ? `Trigger shoots${gun.reload ? ' · point off the screen to reload' : ''} · right stick click: coins and Start` : 'Right stick click: coins and Start' };
       const emu = con.emu = new StreamedGame({ helper, file: g.file, ...opts, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
     } else if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.mac) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the Mac helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
@@ -988,7 +992,7 @@ async function powerConsole(con, on) {
       if (!con.on) return;
       const gun = cart.gun?.gun && (!cart.gun.pad || con.wantGun || inRange()) ? cart.gun : null;
       con.emu = new EmuInstance({
-        core: gun ? gun.core : sys.core, gun: gun?.gun, ext: g.ext || extOf(g.file || ''), romUrl, reload: gun?.reload, rom: g.rom && `${g.rom}.${g.ext || 'zip'}`, extra, name: `${con.cart.system}-${g.name}`,
+        core: gun ? gun.core : sys.core, gun: gun?.gun, ext: g.ext || extOf(g.file || ''), romUrl, reload: gun?.reload, rom: g.rom && `${g.rom}.${g.ext || 'zip'}`, extra, name: `${con.cart.system}-${g.name}`, oldSave: oldSaves.has(g.file) || sys.media === 'disc',
         onExit: () => exitSit(),
         onToast: (t) => toast(t, false, 2000),
         onStart: () => { if ((sit && sit.console === con) || playingWith() === con) con.emu.setGamepad(true); if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) { autoCache(g); if (g.rom) for (const [n] of extra) { const z = arcadeZips.get(ARC.romId(n)); if (z) autoCache(z); } } },
@@ -1206,6 +1210,9 @@ function addSpine(cart) {
 const ROMCACHE = 'retroden-roms-v1';
 const offline = new Set(JSON.parse(localStorage.getItem('retroden.offline') || '[]'));
 const saveOfflineList = () => localStorage.setItem('retroden.offline', JSON.stringify([...offline]));
+// games played before each had its own save file (emu.html)
+if (!localStorage.getItem('retroden.oldsaves')) localStorage.setItem('retroden.oldsaves', JSON.stringify([...offline]));
+const oldSaves = new Set(JSON.parse(localStorage.getItem('retroden.oldsaves')));
 const romKey = (g) => 'https://retroden.invalid/rom/' + encodeURIComponent(g.file);
 async function romSource(g) {
   if (!g.file || !('caches' in window)) return g.url;
@@ -1343,7 +1350,7 @@ function hold(item) {
   if (held && held !== item) { if (xr.on) xr.drop(held); else returnOrDrop(held); }
   const riders = item.kind === 'tv' ? modems.filter((md) => tvUnder(md) === item) : [];
   for (const md of riders) item.group.attach(md.group); // a modem on top goes along with its TV (attached before the TV tilts in your hands)
-  held = item; item.held = true; heldRot = 0;
+  held = item; item.held = true; heldRot = 0; together.touch(item.key);
   if (!xr.attach(item)) poseHeld(item); // in VR the item goes into the hand that grabbed it
   if (item.kind === 'plug' && item.console.plug) unplug(item.console, true);
   rebuildTargets();
@@ -1601,7 +1608,7 @@ function enterSit(tv, kind) {
   const hud = $('#sit-hud'); hud.hidden = false;
   if (kind === 'browse') { hud.textContent = 'Browsing on the TV · your mouse and keyboard go to the page · Esc to stand up'; renderWebBar(); webTV.refreshState(tv); return; }
   hud.textContent = kind === 'play'
-    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · ${con?.emu instanceof StreamedGame ? (con.emu.gun ? 'point off the screen to reload' + (con.emu.api === 'arcade' ? ' · Backspace: coin · Enter: start' : '') : 'Backspace: coin · Enter: start') : 'F2 save state · F4 load'} · Esc / F1 / Select+Start to stand up`
+    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · ${con?.emu instanceof StreamedGame ? (con.emu.gun ? 'point off the screen to reload' + (con.emu.api === 'arcade' ? ' · Enter: coins and start' : '') : 'Enter: coins and start') : 'F2 save state · F4 load'} · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
@@ -1685,7 +1692,7 @@ renderer.domElement.addEventListener('mousedown', (e) => {
   if (A.click?.[1]) A.click[1]();
 });
 controls.addEventListener('unlock', () => { if (!sit && $('#menu').hidden) showStart(true); });
-controls.addEventListener('lock', () => { $('#start').hidden = true; userInteracted = true; });
+controls.addEventListener('lock', () => { $('#start').hidden = true; userInteracted = true; together.enter({ inside: true }); });
 function showStart(v) { $('#start').hidden = !v; if (v) { renderQuick(); $('#enter').textContent = 'Resume'; } }
 $('#enter').addEventListener('click', () => { userInteracted = true; controls.lock(); });
 
@@ -1736,14 +1743,14 @@ const localKey = () => 'retroden.room' + (roomId() ? ':' + roomId() : '');
 const stateUrl = () => '/api/state' + (roomId() ? '?room=' + encodeURIComponent(roomId()) : '');
 const helperRooms = () => helper.ok && (!roomId() || (helper.status?.features || []).includes('rooms')); // an older helper only knows one room
 async function save() {
-  dirty = false;
+  dirty = false; if (together.visited) return; // the room belongs to the player you joined: they save it
   const s = serialize();
   localStorage.setItem(localKey(), JSON.stringify(s));
   if (helperRooms()) helper.post(stateUrl(), s).then((r) => { if (!r?.ok) markDirty(); }, markDirty); // retry next tick
 }
 setInterval(() => { if (dirty) save(); }, 4000);
 addEventListener('beforeunload', () => {
-  if (!dirty) return;
+  if (!dirty || together.visited) return;
   const s = JSON.stringify(serialize());
   localStorage.setItem(localKey(), s);
   if (helper.mac && helperRooms() && navigator.sendBeacon) navigator.sendBeacon(helper.base + stateUrl(), new Blob([s], { type: 'text/plain' })); // text/plain: no preflight
@@ -2325,6 +2332,164 @@ function updateChips() {
   $('#st-mode').textContent = settings.emuMode === 'native' ? 'Native RetroArch' : 'Browser cores';
 }
 
+// ============================================================ two players in this room (js/together.js, js/share.js)
+// Each item as the other player needs to know it: a record, null when it's where it belongs (a game on its shelf),
+// or undefined when it's in somebody's hand or goes along with something else.
+function liveItem(it) {
+  if (it.held) return undefined;
+  const g = it.group, o = { key: it.key, kind: it.kind };
+  if (it.kind === 'cart') {
+    if (it.inConsole) return { ...o, in: it.inConsole.key };
+    if (shelf.isParked(it) || (it.offShelf && !g.visible) || (it.home && it.home.pos.distanceToSquared(g.position) < 1e-6)) return null;
+  }
+  if (it.kind === 'plug' && it.console.plug) return undefined;
+  if (it.kind === 'record') { o.rec = it.rec; if (it.onTurntable) return { ...o, tt: 1 }; }
+  if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = !!it.hasRecord; }
+  if (g.parent !== scene) return undefined;
+  o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4);
+  if (it.kind === 'tv') { const s = it.source; Object.assign(o, { model: it.model, scale: +(it.scale || 1).toFixed(3), filter: it.filter, source: s === 'av' ? 'av:0' : s === SOURCE_WEB || s === SOURCE_CAPTURE ? SOURCE_OFF : s, name: s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null }); if (s.startsWith('show:')) o.ep = it.epIdx ?? null; }
+  if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; o.game = it.theirs || ourGame(it); }
+  return o;
+}
+const liveItems = () => items.map((it) => [it.key, liveItem(it)]);
+function ourGame(con) { // how the other player gets the game running on this console, or null when it's off
+  const e = con.emu; if (!con.on) return null;
+  if (con.glitch) return { kind: 'glitch' };
+  if (e instanceof StreamedGame) return e.id ? { kind: 'mac', api: e.api, id: e.id, gun: e.gun || null, reload: e.reload, tip: e.tip } : { kind: 'wait' };
+  return e?.canvas ? { kind: 'peer', no: sender.number(e), gun: e.gun || null, tip: e.tip } : { kind: 'wait' };
+}
+function theirGame(con, game) { // the other player switched this console on
+  const was = con.theirs; if (JSON.stringify(was) === JSON.stringify(game)) return;
+  con.theirs = game; con.on = true; con.m.led.material.emissiveIntensity = 3; con.glitch = game.kind === 'glitch' ? glitchTexture() : null;
+  con.emu?.destroy(); con.emu = null; const tip = { tip: game.tip || null };
+  if (game.kind === 'mac') { const emu = con.emu = new StreamedGame({ helper, file: null, watch: game.id, api: game.api, gun: game.gun, reload: game.reload, ...tip, onEnd: () => { if (con.emu === emu) { con.emu = null; emu.destroy(); } } }); }
+  else if (game.kind === 'peer') con.emu = new PeerGame({ no: game.no, send: (o) => together.send(o), gun: game.gun, ...tip });
+  if (sit?.console === con && con.emu) { con.emu.setGamepad(true); con.emu.setActive(true); }
+}
+const ORDER = ['tv', 'console', 'sleeve', 'turntable', 'record', 'cart'];
+async function applyLive(list) {
+  const rank = (o) => { const i = ORDER.indexOf(o.kind); return i < 0 ? 9 : i; };
+  for (const o of [...list].sort((a, b) => rank(a) - rank(b))) {
+    let it = items.find((x) => x.key === o.key);
+    if (!it) {
+      if (o.gone || o.home) continue;
+      it = await makeItem(o); if (!it) continue;
+    }
+    if (it.held && !it.byPeer) continue; // it's in my hand
+    it.byPeer = false; it.held = false;
+    if (o.gone) { if (it.kind === 'record') { if (it.onTurntable) { turntable.record = null; it.onTurntable = false; } removeItem(it); } continue; }
+    if (it.kind === 'cart') {
+      const con = o.in && items.find((x) => x.key === o.in);
+      if (it.inConsole && it.inConsole !== con) ejectCart(it.inConsole, false);
+      if (o.home) { if (it.home) returnHome(it); else { it.group.visible = false; shelf.stash(it); } continue; }
+      if (con) { if (con.cart !== it) { loadLabel(it); insertCart(con, it); } continue; }
+      it.group.visible = true; loadLabel(it);
+    }
+    if (it.kind === 'record' && o.tt) { if (!it.onTurntable) putOnTurntable(it); continue; }
+    if (it.kind === 'sleeve') it.hasRecord = o.hasRecord;
+    if (o.pos) {
+      if (it.kind === 'record') it.onTurntable = false;
+      scene.add(it.group); it.group.scale.setScalar(1); it.group.position.fromArray(o.pos); it.group.rotation.set(0, o.rotY || 0, 0);
+      if (it.kind === 'tv') { setTVScale(it, o.scale || 1, o.pos[1]); if (o.filter !== it.filter) { it.filter = o.filter; applyTVFilter(it); } }
+      it.group.updateMatrixWorld(true);
+    }
+    if (it.kind === 'pad') it.placed = true;
+    if (it.kind === 'console') {
+      const tv = o.plug && tvs.find((t) => t.key === o.plug.tv);
+      if (tv && (it.plug?.tv !== tv || it.plug.input !== o.plug.input)) plugIn(it, tv, o.plug.input);
+      else if (!o.plug && it.plug) unplug(it);
+      it._game = o.game; // once the cartridges are in
+    }
+    if (it.kind === 'tv') {
+      let s = o.source; const at_ = (l, p) => { const i = l.findIndex((x) => x.name === o.name); return i < 0 ? it.source : p + i; };
+      if (s?.startsWith('ch:')) s = at_(channels, 'ch:'); else if (s?.startsWith('show:')) s = at_(shows, 'show:');
+      it._src = [s, o.ep];
+    }
+  }
+  for (const it of items) if (it._game !== undefined) {
+    const g = it._game; delete it._game;
+    if (!g) { if (it.on) await powerConsole(it, false); }
+    else if (it.on && !it.theirs && !together.guest) together.touch(it.key); // both of you switched it on: the host's game counts
+    else { if (it.on && !it.theirs) await powerConsole(it, false); theirGame(it, g); }
+  }
+  for (const tv of tvs) if (tv._src) { const [s, ep] = tv._src; delete tv._src; if (s && s !== (tv.source === 'av' ? 'av:0' : tv.source) && tv.source !== SOURCE_WEB) setTVSource(tv, s, { episode: ep ?? undefined }); else if (ep != null && tv.epIdx !== ep && s?.startsWith('show:')) playShow(tv, +s.slice(5), ep); }
+  rebuildTargets(); markDirty();
+}
+async function makeItem(o) { // something this room doesn't have yet
+  if (o.kind === 'tv') return createTV(o.model, o.key);
+  if (o.kind === 'console') { const c = createConsole(o.system, o.key); c.group.position.fromArray(o.pos || [0, 0, 0]); c.group.updateMatrixWorld(true); if (c.plugItem) { dropPlug(c); homePads(c, true); } return c; }
+  if (o.kind === 'sleeve') { const s = await createSleeve(o.rec, o.key); s.hasRecord = o.hasRecord; return s; }
+  if (o.kind === 'record') { const r = createRecord(o.rec); r.key = o.key; return r; }
+  return o.kind === 'modem' ? createModem(o.key) : null;
+}
+let peerItem = null; const peerAt = { p: new THREE.Vector3(), q: new THREE.Quaternion() };
+function peerHold(key, v) { // what the other player carries follows their hand
+  if (peerItem?.key !== key) {
+    peerDrop(); const it = items.find((x) => x.key === key); if (!it || (it.held && !it.byPeer)) return;
+    if (it.kind === 'plug' && it.console.plug) unplug(it.console, true);
+    if (it.kind === 'cart' && it.inConsole) ejectCart(it.inConsole, false);
+    if (it.kind === 'cart') loadLabel(it);
+    if (it.kind === 'record' && it.onTurntable) { turntable.record = null; it.onTurntable = false; }
+    const g = it.group; g.visible = true; scene.attach(g); it.held = it.byPeer = true; peerItem = it; g.position.fromArray(v); g.quaternion.fromArray(v, 3); rebuildTargets();
+  }
+  peerAt.p.fromArray(v); peerAt.q.fromArray(v, 3);
+}
+function peerDrop() { // where it ends up comes with the next records; this only covers a player who left with it
+  const it = peerItem; peerItem = null; if (!it?.byPeer) return;
+  setTimeout(() => { if (!it.byPeer || peerItem === it) return; it.byPeer = it.held = false; if (it.kind === 'cart') returnHome(it); else { const p = it.group.position; p.y = groundAt(p); it.group.rotation.set(0, it.group.rotation.y, 0); rebuildTargets(); } }, 3000);
+}
+const together = createTogether({
+  helper, toast,
+  room: { scene, camera, id: () => roomId(), has: (id) => !id || HW.PKG.rooms.some((r) => r.id === id), keys: () => items.map((i) => i.key), itemsNow: liveItems, apply: applyLive, held: () => held, peerHold, peerDrop,
+    hands: () => (xr.on ? xr.handPoses(together.pack) : {}), reload: () => { if (xr.on || xrWasOn()) xr.markReenter(); location.reload(); } },
+  onChange: ({ peer, was }) => {
+    if (was && !peer) for (const c of items) if (c.kind === 'console' && c.theirs) powerConsole(c, false); // their games go with them
+    if (peer && !was) for (const c of items) if (c.kind === 'console' && c.emu instanceof EmuInstance && c.emu.gun) toast(`Start ${c.cart.game.name} again to play it with two guns.`, false, 7000);
+    renderPlayers();
+  },
+  onMessage: (o) => {
+    if (o.t === 'in') sender.input(o.no, o.ev, (emu) => gunCon?.emu === emu || !!pads.aimOf(emu));
+    else if (o.t === 'cmd') sender.command(o.no, o.what);
+  },
+  onBinary: (b) => { for (const c of items) if (c.emu instanceof PeerGame && c.emu.no === b[1]) return c.emu.feed(b[0], b); },
+});
+const xrWasOn = () => !!sessionStorage.getItem('retroden.reenterVR');
+const sender = createSender({ send: (b) => together.sendBinary(b), fps: () => (/Quest|OculusBrowser/i.test(navigator.userAgent) ? 30 : 60) }); // a headset already draws the room 72 times a second
+// two light guns need the Mac: the browser's arcade emulator has one pointer
+const twoGuns = (cart) => !!cart.gun && together.paired && helper.mac && !!cart.game.file && cart.game.ext !== '7z' && (helper.status?.features || []).includes('party');
+function updateTogether(dt, now) {
+  together.update(dt, now);
+  if (peerItem?.byPeer) { const k = 1 - Math.exp(-dt * 16); peerItem.group.position.lerp(peerAt.p, k); peerItem.group.quaternion.slerp(peerAt.q, k); }
+  sender.update(now, !!together.peer);
+}
+// ---- who can be joined: on the start screen, and in the headset's Room menu
+let openPlayers = [];
+const roomName = (id) => (id ? HW.PKG.rooms.find((r) => r.id === id)?.name || 'their own room' : 'Classic');
+async function pollPlayers() { if (!together.paired && helper.mac && (helper.status?.features || []).includes('party')) openPlayers = await together.list(); else openPlayers = []; renderPlayers(); }
+setInterval(() => { if (!$('#start').hidden || xr.on) pollPlayers(); }, 3000);
+function leaveRoom() { if (together.leave()) { // back to your own room, as you left it
+    if (xr.on) xr.markReenter(); location.reload(); } else toast('You left the other player’s room.'); }
+function playerRows() {
+  const p = together.peer;
+  if (p) return [{ label: together.guest ? `You're in ${p.name}'s room` : `Player 2: ${p.name}`, sub: together.guest ? 'Leave' : '✓ Here', fn: () => { if (together.guest) leaveRoom(); } }];
+  return openPlayers.map((q) => ({ label: `Join ${q.name} · ${roomName(q.room)}`, sub: 'Join', fn: () => together.join(q) }));
+}
+function renderPlayers() {
+  const el = $('#players'); if (!el) return;
+  const rows = playerRows(), html = rows.map((r, i) => `<button style="margin:0 4px 6px" data-i="${i}">${esc(r.label)}${r.sub === 'Leave' ? ' · leave' : ''}</button>`).join('');
+  if (el._last === html) return; el._last = html; el.innerHTML = html; el.hidden = !rows.length;
+  el.querySelectorAll('button').forEach((b) => { b.onclick = () => playerRows()[+b.dataset.i]?.fn(); });
+}
+// ---- the headset's Save menu, for the game you're playing (or the nearest one that's on)
+function gameMenu() {
+  let con = playingWith() || (sit?.kind === 'play' ? sit.console : null);
+  if (!con) { let bd = 5; for (const tv of tvs) { const c = onConsole(tv), d = tv.group.position.distanceTo(camera.position); if (c?.emu && d < bd) { bd = d; con = c; } } }
+  const emu = con?.emu; if (!emu) return null;
+  const name = con.cart?.game.name || con.m.name, mac = emu instanceof StreamedGame && !emu.peer;
+  return { name, note: mac ? (emu.api === 'arcade' ? 'No save states here yet.' : 'It saves inside the game.') : 'One saved state per game.',
+    rows: [...(mac ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(mac && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
+}
+
 // ============================================================ VR (WebXR)
 const xr = setupXR({
   renderer, scene, camera, settings, saveSettings,
@@ -2332,7 +2497,7 @@ const xr = setupXR({
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     isParked: (it) => shelf.isParked(it),
     pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, getSeat: () => seated, standUp, playingWith, setTVScale,
-    aimGun, releaseGun, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
+    aimGun, releaseGun, peerHead: () => together.head, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
     hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
@@ -2346,10 +2511,10 @@ const xr = setupXR({
       userInteracted = true; ensureAudio();
       applyLite(true); driveEmus(true);
       if (controls.isLocked) controls.unlock();
-      $('#start').hidden = true; $('#menu').hidden = true;
+      $('#start').hidden = true; $('#menu').hidden = true; together.enter({ inside: true, vr: true });
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
     },
-    onSessionEnd: () => { seated = null; driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
+    onSessionEnd: () => { seated = null; together.enter({ vr: false }); driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2361,7 +2526,8 @@ const xr = setupXR({
       ...shows.map((s, i) => ({ label: `On demand · ${s.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'show:' + i); sitAt(t); } } })),
     ],
     roomStyles: () => [['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([id, name]) => ({ id, name, active: id === (activeRoomStyle()?.id || '') })),
-    setRoomStyle: (id) => { settings.roomStyle = id; saveSettings(); xr.markReenter(); location.reload(); },
+    players: () => playerRows(), game: () => gameMenu(),
+    setRoomStyle: (id) => { if (together.guest) return toast(`${together.peer?.name || 'The other player'} picks the room while you're visiting.`, true); settings.roomStyle = id; saveSettings(); xr.markReenter(); location.reload(); },
     comfort: () => settings,
     setComfort: (k, v) => xr.setComfort(k, v),
     exitVR: () => xr.exit(),
@@ -2411,6 +2577,7 @@ function frame() {
   updateModems(now, camera.position);
   updateGuns();
   updateHardware(now);
+  updateTogether(dt, now);
   shelf.update(camera.position);
   renderer.shadowMap.needsUpdate = !!held || now < shadowUntil;
   updateBlow(dt);
@@ -2523,7 +2690,8 @@ function bindDrive() {
   if (helper.mac) setTimeout(pollDurations, 90000);
   updateChips();
   if (SP.isLoggedIn()) SP.initPlayer();
+  if (helper.mac && (helper.status.features || []).includes('party')) { together.start(); renderPlayers(); }
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

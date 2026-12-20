@@ -51,6 +51,30 @@
   // keep the last picture readable, so the room can copy it onto the TV at any moment
   const getCtx = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type, o) { return getCtx.call(this, type, /^webgl/.test(type) ? { ...o, preserveDrawingBuffer: true } : o); };
+  // ---- sound: everything a core plays goes through one volume knob, and can also be sent to a second player from before it
+  let volume = 0.8, listener = null; const mixers = new Map(); // audio context → { bus, knob, ear }
+  const join = AudioNode.prototype.connect, part = AudioNode.prototype.disconnect;
+  function mixer(ctx) {
+    let m = mixers.get(ctx); if (m) return m;
+    m = { bus: ctx.createGain(), knob: ctx.createGain(), ear: null }; m.knob.gain.value = volume; join.call(m.bus, m.knob); join.call(m.knob, ctx.destination);
+    mixers.set(ctx, m); listen(ctx, m); return m;
+  }
+  const speakers = (to) => to instanceof AudioDestinationNode && !(to.context instanceof OfflineAudioContext);
+  AudioNode.prototype.connect = function (to, ...a) { if (!speakers(to)) return join.call(this, to, ...a); join.call(this, mixer(to.context).bus, ...a); return to; };
+  AudioNode.prototype.disconnect = function (to, ...a) { return part.call(this, ...(to === undefined ? [] : [speakers(to) ? mixer(to.context).bus : to]), ...a); };
+  function listen(ctx, m) {
+    if (!listener) { if (m.ear) { m.ear.onaudioprocess = null; part.call(m.bus, m.ear); part.call(m.ear); m.ear = null; } return; }
+    if (m.ear) return;
+    m.ear = ctx.createScriptProcessor(1024, 2, 2);
+    m.ear.onaudioprocess = (e) => {
+      const l = e.inputBuffer.getChannelData(0), r = e.inputBuffer.getChannelData(1), s = new Int16Array(l.length * 2);
+      for (let i = 0; i < l.length; i++) { s[i * 2] = Math.max(-1, Math.min(1, l[i])) * 32767; s[i * 2 + 1] = Math.max(-1, Math.min(1, r[i])) * 32767; }
+      listener?.(ctx.sampleRate, s);
+    };
+    join.call(m.bus, m.ear); join.call(m.ear, ctx.destination); // (its own output is silent; it only runs when connected)
+  }
+  window.__volume = (v) => { volume = v; for (const m of mixers.values()) m.knob.gain.value = v; return mixers.size > 0; };
+  window.__tap = (f) => { listener = f; for (const [ctx, m] of mixers) listen(ctx, m); return true; };
   const q = new URLSearchParams(location.search);
   window.__id = q.get('id');
   window.EJS_player = '#game';
@@ -61,7 +85,7 @@
   window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
   window.EJS_startOnLoaded = true;
   window.EJS_color = '#222';
-  window.EJS_volume = 0.8;
+  window.EJS_volume = 1; // (the volume is ours: see mixer above)
   window.EJS_disableAutoLang = true;
   window.EJS_noAutoFocus = true;
   if (q.get('bios')) window.EJS_biosUrl = q.get('bios');
@@ -139,7 +163,24 @@ notification_show_remap_load = "false"
       try { for (const [name, data] of await got) this.gameManager.FS.writeFile('/' + name, data); } catch (e) { console.warn('arcade files', e); }
     };
   }
-  window.EJS_ready = () => { if (romFile) nameRom(); if (gun) plugGun(); post({ type: 'ready' }); };
+  // ---- in-game saves are filed under the game file's name. Every library game used to arrive as "file", so games on one
+  // system wrote over each other's saves. Each game has its own name now; a save it made before is copied over once.
+  const own = String(window.EJS_gameName).replace(/[#<$+%>!`&*'|{}/\\?"=@:^\r\n]/g, '').replace(/\./g, '').trim() || 'game';
+  function nameSave() {
+    const ej = window.EJS_emulator, base = ej.getBaseFileName, start = ej.startGame;
+    ej.getBaseFileName = function (force) { return force && !this.started ? own : base.call(this, force); };
+    ej.startGame = function () { try { adopt(this.gameManager.FS, this.fileName.replace(/\.[^.]*$/, '')); } catch (e) { console.warn('saves', e); } return start.call(this); };
+  }
+  function adopt(FS, mine) {
+    const before = String(window.EJS_gameName).replace(/[#<$+%>!`&*'|{}/\\?"=@:^\r\n]/g, '').trim(), olds = [before, before.replace(/\.[^.]*$/, ''), ...(q.get('oldsave') && mine === own ? ['file'] : [])];
+    const dirs = ['/data/saves', ...FS.readdir('/data/saves').filter((d) => d[0] !== '.').map((d) => '/data/saves/' + d).filter((d) => FS.isDir(FS.stat(d).mode))];
+    for (const dir of dirs) {
+      const files = FS.readdir(dir).filter((f) => FS.isFile(FS.stat(dir + '/' + f).mode)); if (files.some((f) => f.replace(/\.[^.]*$/, '') === mine)) continue;
+      const old = olds.find((o) => o !== mine && files.some((f) => f.replace(/\.[^.]*$/, '') === o)); if (!old) continue;
+      for (const f of files) if (f.replace(/\.[^.]*$/, '') === old) FS.writeFile(`${dir}/${mine}${f.slice(old.length)}`, FS.readFile(`${dir}/${f}`));
+    }
+  }
+  window.EJS_ready = () => { if (romFile) nameRom(); else nameSave(); if (gun) plugGun(); post({ type: 'ready' }); };
   window.EJS_onGameStart = () => {
     const tryCanvas = (n = 0) => {
       const c = document.querySelector('#game canvas');
@@ -170,7 +211,8 @@ notification_show_remap_load = "false"
     catch (e) { say('Could not load the state'); }
   }
   function flush() { try { gm().saveSaveFiles(); gm().FS.syncfs(false, () => post({ type: 'flushed' })); } catch { post({ type: 'flushed' }); } }
-  setInterval(() => { try { if (window.EJS_emulator && window.EJS_emulator.started) gm().saveSaveFiles(); } catch {} }, 20000);
+  let storing = false; // written to storage too, so switching the headset off doesn't lose them
+  setInterval(() => { try { if (window.EJS_emulator && window.EJS_emulator.started && !storing) { gm().saveSaveFiles(); storing = true; gm().FS.syncfs(false, () => { storing = false; }); } } catch {} }, 20000);
   window.addEventListener('keydown', (e) => {
     if (e.code === 'F2') { e.preventDefault(); saveState(); }
     if (e.code === 'F4') { e.preventDefault(); loadState(); }

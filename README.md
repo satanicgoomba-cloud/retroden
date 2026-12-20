@@ -28,7 +28,7 @@ A browser-based retro game room for macOS, inspired by EmuVR: walk around a den 
 Every console, handheld, arcade cabinet, controller, TV and cartridge starts as a simple box stand-in. Put your own `.glb` models and names in `RetroDen/Packages/<name>/package.json` (or import a folder/.zip in Settings → Model packages) and they replace the boxes. Packages stay on your machine and are never uploaded. Full guide: [PACKAGES.md](PACKAGES.md).
 
 ## Hardware
-Consoles plug into TVs with AV cables (click the plug, then click a TV input). Pick up a controller to play while standing; pick up a handheld to play it in your hands; the arcade cabinet has its own screen. Power and reset buttons work, in-game saves are kept automatically, and F2 / F4 save and load states.
+Consoles plug into TVs with AV cables (click the plug, then click a TV input). Pick up a controller to play while standing; pick up a handheld to play it in your hands; the arcade cabinet has its own screen. Power and reset buttons work, in-game saves are kept automatically, and F2 / F4 save and load states (in VR, hold the left stick down while you play for Save, Load and Reset). Every game has its own save file.
 
 ## Live TV
 Every channel is a looping schedule computed from the clock, so it's always "on air" with no server: flip to a channel and you land mid-show, and every TV agrees on what's playing. Six Internet Archive channels come preinstalled (cartoons, classic TV, commercials, movies, silent films, Prelinger). Add your own in Tab → Live TV with archive.org links, item ids, `collection:<id>` or `search:<words>`. Archive video streams through the local helper (archive.org's file servers don't allow it to be drawn onto a 3D screen directly).
@@ -41,7 +41,7 @@ WASD move · mouse look · Shift run · C crouch · **Click** pick up / place / 
 - **Offline:** Tab → Games → *Save offline* keeps a ROM in browser storage so it loads instantly; games under 128 MB are kept automatically after the first play.
 - **Browser cores (default):** RetroArch's libretro cores (via EmulatorJS) run inside the page, one per console, so every TV can show a live game at once. Keyboard or gamepad; only the console you're sitting at gets input.
 - **Native RetroArch:** Settings → *Run games with* → Native. The helper launches `/Applications/RetroArch.app` with your installed cores and the room captures its window onto the TV.
-- **Arcade:** put FBNeo zips in `ROMs/Arcade` and keep their short names (`ptblank.zip`); the emulator knows a game only by that name, and RetroDen shows the real title. Some boards need a BIOS zip beside them, for example `neogeo.zip` for Neo Geo, `namcoc75.zip` for Point Blank, `cchip.zip` for Operation Wolf. RetroDen tells you which. Select is the coin slot (left stick click in VR). Light gun games get the gun; the second button (right A in VR) is grenades or bombs.
+- **Arcade:** put FBNeo zips in `ROMs/Arcade` and keep their short names (`ptblank.zip`); the emulator knows a game only by that name, and RetroDen shows the real title. Some boards need a BIOS zip beside them, for example `neogeo.zip` for Neo Geo, `namcoc75.zip` for Point Blank, `cchip.zip` for Operation Wolf. RetroDen tells you which. Start puts the coins in by itself (right stick click in VR); Select is the coin slot if you want more (left stick click). Light gun games get the gun; the second button (right A in VR) is grenades or bombs.
 - Some systems need BIOS files (Sega CD, Saturn, PS1 for best compatibility).
 
 ## Records (Spotify)
@@ -58,7 +58,16 @@ Games that used a light gun are found by name (`js/lightgun.js`). Start one from
 
 Wii light gun games run in Dolphin on the Mac (`helper/wii.js`) and are streamed to the TV in the room; nothing has to be allowed in macOS. Needs Dolphin and ffmpeg. Settings and saves are kept in `~/.retroden/wii`, apart from your own Dolphin.
 
-Arcade games the browser's emulator doesn't have yet (Sega Model 2 such as The House of the Dead, some Namco boards) run on the Mac in RetroArch's FBNeo core (`helper/arcade.js`) and are streamed the same way. Needs the FBNeo core in RetroArch (Online Updater → Core Downloader → Arcade (FinalBurn Neo)) and Apple's command line tools; the helper builds a small windowless player from `helper/arcade-host.c` the first time. Zips keep their FBNeo names: the first release of The House of the Dead is `hotdo.zip`, Revision A is `hotd.zip`. Left stick click: coin, right stick click: Start, point off the screen: reload. Arcade games play on a cabinet or on the arcade box plugged into a TV.
+Arcade games the browser's emulator doesn't have yet (Sega Model 2 such as The House of the Dead, some Namco boards) run on the Mac in RetroArch's FBNeo core (`helper/arcade.js`) and are streamed the same way. Needs the FBNeo core in RetroArch (Online Updater → Core Downloader → Arcade (FinalBurn Neo)) and Apple's command line tools; the helper builds a small windowless player from `helper/arcade-host.c` the first time. Zips keep their FBNeo names: the first release of The House of the Dead is `hotdo.zip`, Revision A is `hotd.zip`. Right stick click: coins and Start, point off the screen: reload. Arcade games play on a cabinet or on the arcade box plugged into a TV.
+
+
+## Two players
+
+A second headset (or computer) opens the same Wi-Fi address, enters the same 6-digit code, and picks **Join …** on the start screen or in the VR menu's Room tab. You see each other, and whatever one of you moves, plugs in or switches on changes for both. Whoever starts a game is player 1; the other sits down at the same TV, or just points a gun at it, and is player 2. Both need helper 1.9 or later.
+
+- Browser games run on player 1's device, which sends the picture and sound through the Mac (`js/share.js`, `helper/party.js`). Arcade light gun games run on the Mac while two of you play, because the browser's emulator has only one pointer.
+- Wii games: player 2 watches, there is one Wii Remote.
+- Not shared: web TVs, records playing, voice. The room stays the first player's; nothing is saved to the guest's.
 
 ## Sitting down and the TV remote
 

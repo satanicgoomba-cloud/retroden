@@ -8,6 +8,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { spawn, execFile, spawnSync } = require('child_process');
+const { createWatchers } = require('./watchers');
 
 const RAM_MB = 384, GRACE_MS = 30000; // the game stops when nobody has watched it for this long
 const MAX_BEHIND = 8;                 // frames on their way to the headset before new ones are skipped
@@ -92,7 +93,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     for (const k in INI) fs.writeFileSync(path.join(user, 'Config', k + '.ini'), INI[k]);
     const fifo = path.join(user, 'Pipes', 'gun');
     if (!fs.existsSync(fifo)) await run('/usr/bin/mkfifo', [fifo]);
-    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, hold: 0, down: false, timers: [], dead: false };
+    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, hold: 0, down: false, timers: [], dead: false, watchers: createWatchers() };
     try {
       await ramDisk();
       g.pipe = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
@@ -113,7 +114,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     g.dead = true; if (game === g) game = null;
     for (const t of g.timers) clearInterval(t);
     clearTimeout(g.hold);
-    try { g.res?.end(); } catch {}
+    try { g.res?.end(); } catch {} g.watchers.end();
     g.enc?.ff.kill('SIGKILL');
     if (g.proc) { const p = g.proc, gone = new Promise((r) => p.on('exit', r)); p.kill(); if (!(await Promise.race([gone.then(() => true), sleep(4000)]))) { p.kill('SIGKILL'); await Promise.race([gone, sleep(1000)]); } }
     if (g.pipe !== undefined) try { fs.closeSync(g.pipe); } catch {}
@@ -123,8 +124,9 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
 
   // ---------- picture and sound out: [type][length][data]. 1 = frame number + JPEG, 2 = 32 kHz stereo sound, 3 = JSON
   function put(g, type, ...parts) {
-    const r = g.res; if (!r || r.destroyed) return;
     const head = Buffer.alloc(5); head[0] = type; head.writeUInt32LE(parts.reduce((n, b) => n + b.length, 0), 1);
+    g.watchers.put(head, type, g.seq, parts);
+    const r = g.res; if (!r || r.destroyed) return;
     r.cork(); r.write(head); for (const b of parts) r.write(b); r.uncork();
   }
   const say = (g, o) => put(g, 3, Buffer.from(JSON.stringify(o)));
@@ -178,8 +180,13 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     else if (Date.now() - g.seen > GRACE_MS) turn(() => shut(g));
   }
   function need(id) { if (!game || game.dead || game.id !== id) throw fail('That game is not running', 404); return game; }
-  function stream(id, req, res) {
+  function stream(id, req, res, view) {
     const g = need(id);
+    if (view) { // the other player watches: there is one Wii Remote
+      g.watchers.add(view, res, g.seq); req.socket.setNoDelay(true);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+      return say(g, { hello: true });
+    }
     if (g.res) try { g.res.end(); } catch {}
     req.socket.setNoDelay(true);
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
@@ -194,8 +201,9 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     if (on) { clearTimeout(g.hold); g.hold = 0; if (!g.down) { g.down = true; g.downAt = Date.now(); send(g, 'PRESS B'); } }
     else if (g.down && !g.hold) g.hold = setTimeout(() => { g.hold = 0; g.down = false; if (!g.dead) send(g, 'RELEASE B'); }, Math.max(0, g.downAt + 55 - Date.now()));
   }
-  function input({ id, ack, ev }) {
+  function input({ id, ack, ev, view }) {
     const g = need(id);
+    if (view) { g.watchers.ack(view, ack); return { ok: true }; }
     if (Number.isInteger(ack) && ack > g.ack && ack <= g.seq) g.ack = ack;
     for (const e of (Array.isArray(ev) ? ev : []).slice(0, 100)) {
       if (!Array.isArray(e)) continue;

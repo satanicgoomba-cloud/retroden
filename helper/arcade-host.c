@@ -2,7 +2,7 @@
 // time it's needed: clang -O2 -o host arcade-host.c -framework CoreGraphics -framework ImageIO -framework CoreFoundation
 //   host <core.dylib> <game.zip> <system folder> <save folder> <gun: 0|1>
 // Out: [type][length, 32 bits][data]: 1 = a JPEG picture, 2 = stereo 16-bit sound, 3 = JSON.
-// In, one per line: "aim x y" (0…1 from the top left), "off", "btn <player> <libretro pad button> <0|1>".
+// In, one per line: "aim <player> x y" (0…1 from the top left), "off <player>", "reset", "btn <player> <libretro pad button> <0|1>".
 // It stops when its input closes, so it can never outlive the helper.
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -24,8 +24,8 @@ struct variable { const char *key, *value; };
 enum { DEV_JOYPAD = 1, DEV_LIGHTGUN = 4 };
 
 static const char *sysDir, *saveDir;
-static int gun, format, rotation, eof; // format: 0 = 0RGB1555, 1 = XRGB8888, 2 = RGB565
-static double aimX = 0.5, aimY = 0.5, aspect = 0; static bool off;
+static int gun, format, rotation, eof, again; // format: 0 = 0RGB1555, 1 = XRGB8888, 2 = RGB565
+static double aimX[2] = { 0.5, 0.5 }, aimY[2] = { 0.5, 0.5 }, aspect = 0; static bool off[2] = { false, true };
 static bool pad[4][16];
 static uint32_t *pic; static size_t picSize; static bool fresh; static unsigned picW, picH;
 static int16_t *snd; static size_t sndLen, sndCap;
@@ -89,8 +89,9 @@ static void poll(void) {
     char *s = b, *e;
     while ((e = strchr(s, '\n'))) {
       *e = 0; double x, y; unsigned p, i, v;
-      if (sscanf(s, "aim %lf %lf", &x, &y) == 2) { aimX = x; aimY = y; off = x < 0 || x > 1 || y < 0 || y > 1; }
-      else if (!strcmp(s, "off")) off = true;
+      if (sscanf(s, "aim %u %lf %lf", &p, &x, &y) == 3 && p < 2) { aimX[p] = x; aimY[p] = y; off[p] = x < 0 || x > 1 || y < 0 || y > 1; }
+      else if (sscanf(s, "off %u", &p) == 1 && p < 2) off[p] = true;
+      else if (!strcmp(s, "reset")) again = 1;
       else if (sscanf(s, "btn %u %u %u", &p, &i, &v) == 3 && p < 4 && i < 16) pad[p][i] = v;
       s = e + 1;
     }
@@ -101,13 +102,13 @@ static void poll(void) {
 static int16_t input(unsigned port, unsigned dev, unsigned index, unsigned id) {
   if (port > 3) return 0;
   if ((dev & 255) == DEV_JOYPAD) return id < 16 ? pad[port][id] : 0;
-  if ((dev & 255) == DEV_LIGHTGUN && gun && !port) switch (id) { // pad buttons: 0 = trigger, 8 = reload or grenade, 2 = coin, 3 = start
-    case 13: return off ? -0x8000 : (int16_t)(aimX * 0xfffe - 0x7fff);
-    case 14: return off ? -0x8000 : (int16_t)(aimY * 0xfffe - 0x7fff);
-    case 15: return off;
-    case 2: return pad[0][0]; case 3: return pad[0][8]; case 4: return pad[0][1]; case 8: return pad[0][9];
-    case 6: return pad[0][3]; case 7: return pad[0][2];
-    case 9: return pad[0][4]; case 10: return pad[0][5]; case 11: return pad[0][6]; case 12: return pad[0][7];
+  if ((dev & 255) == DEV_LIGHTGUN && gun && port < 2) switch (id) { // pad buttons: 0 = trigger, 8 = reload or grenade, 2 = coin, 3 = start
+    case 13: return off[port] ? -0x8000 : (int16_t)(aimX[port] * 0xfffe - 0x7fff);
+    case 14: return off[port] ? -0x8000 : (int16_t)(aimY[port] * 0xfffe - 0x7fff);
+    case 15: return off[port];
+    case 2: return pad[port][0]; case 3: return pad[port][8]; case 4: return pad[port][1]; case 8: return pad[port][9];
+    case 6: return pad[port][3]; case 7: return pad[port][2];
+    case 9: return pad[port][4]; case 10: return pad[port][5]; case 11: return pad[port][6]; case 12: return pad[port][7];
   }
   return 0;
 }
@@ -140,16 +141,17 @@ int main(int argc, char **argv) {
   FN(void, set_audio_sample, void (*)(int16_t, int16_t)); FN(void, set_audio_sample_batch, size_t (*)(const int16_t *, size_t));
   FN(void, set_input_poll, void (*)(void)); FN(void, set_input_state, int16_t (*)(unsigned, unsigned, unsigned, unsigned));
   FN(void, init, void); FN(bool, load_game, const struct game_info *); FN(void, get_system_av_info, struct av_info *);
-  FN(void, set_controller_port_device, unsigned, unsigned); FN(void, run, void); FN(void, unload_game, void); FN(void, deinit, void);
+  FN(void, set_controller_port_device, unsigned, unsigned); FN(void, run, void); FN(void, reset, void); FN(void, unload_game, void); FN(void, deinit, void);
   set_environment(environment); set_video_refresh(video); set_audio_sample(audioOne); set_audio_sample_batch(audioBatch); set_input_poll(poll); set_input_state(input);
   init();
   struct game_info g = { argv[2], NULL, 0, NULL };
   if (!load_game(&g)) { say("{\"error\":\"The arcade emulator could not load this game\"}"); return 1; }
   struct av_info av = { 0 }; get_system_av_info(&av);
-  set_controller_port_device(0, gun ? DEV_LIGHTGUN : DEV_JOYPAD);
+  for (unsigned p = 0; p < 2; p++) set_controller_port_device(p, gun ? DEV_LIGHTGUN : DEV_JOYPAD);
   double fps = av.timing.fps > 10 ? av.timing.fps : 60, step = 1 / fps, next = now(), mark = next, worked = 0; int frames = 0;
   say("{\"rate\":%d,\"fps\":%.3f}", (int)(av.timing.rate + 0.5), fps); shape(&av.geometry);
   while (!eof) {
+    if (again) { again = 0; reset(); }
     double t = now(); run();
     if (sndLen) { out(2, snd, sndLen * 2); sndLen = 0; }
     if (fresh) { fresh = false; picture(); }

@@ -322,8 +322,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function padUpdate(emu, system, gunHand = null) {
     if (emu !== padEmu) { padRelease(); padEmu = emu; try { emu.resumeAudio(); } catch { /* */ } }
     const L = handBy('left'), R = handBy('right');
-    const pr = (h, b) => !!h?.btn[b];
-    const ax = (h, i) => h?.axes[i] || 0;
+    const pr = (h, b) => !!h?.btn[b] && !(b === 'trigger' && onPanel(h)); // (a menu click isn't for the game)
+    const ax = (h, i) => (onPanel(h) ? 0 : h?.axes[i] || 0);
     padSet(emu, PAD.A, pr(R, 'a') ? 1 : 0); padSet(emu, PAD.B, pr(R, 'b') ? 1 : 0);
     padSet(emu, PAD.X, pr(L, 'a') ? 1 : 0); padSet(emu, PAD.Y, pr(L, 'b') ? 1 : 0);
     padSet(emu, PAD.L, gunHand !== L && pr(L, 'trigger') ? 1 : 0); padSet(emu, PAD.R, gunHand !== R && pr(R, 'trigger') ? 1 : 0);
@@ -459,6 +459,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   // ---------------------------------------------------------------- modes
   let sitState = null; // { sit, saved: { yaw, pos } }
   let stickScaled = false, scaleStop = false; // the stick is still pushed from resizing a TV; the TV is at its size limit
+  let saveT = 0, saveOpened = false;
   let snapArmed = true, chanArmed = true, bothGripT = 0, playGripSeen = false, wasPlaying = null, powerT = 0;
   function sitTeleport(s) {
     const scr = s.tv?.m?.screen; if (!scr) return;
@@ -468,7 +469,11 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const nrm = new THREE.Vector3(0, 0, 1).applyQuaternion(scr.getWorldQuaternion(new THREE.Quaternion())); nrm.y = 0; nrm.normalize();
     const cab = s.tv.kind === 'console';
     const d = cab ? 0.55 : Math.min(2.2 * Math.max(1, s.tv.scale || 1), Math.max(0.9, Math.max(s.tv.m.sw || 0.4, (s.tv.m.sh || 0.3) * 1.33) * (s.tv.scale || 1) * 2.2)); // a TV you made bigger is watched from further back
-    const to = c.clone().addScaledVector(nrm, d);
+    const to = c.clone().addScaledVector(nrm, d), other = api.peerHead?.();
+    if (other && !cab && Math.hypot(other.x - to.x, other.z - to.z) < 0.6) { // the other player is in that spot: sit down next to them
+      const side = new THREE.Vector3(nrm.z, 0, -nrm.x).multiplyScalar(0.75), a = to.clone().add(side), b = to.clone().sub(side), r = api.room();
+      to.copy(!r || Math.abs(a.x) < r.W / 2 - 0.3 && Math.abs(a.z) < r.D / 2 - 0.3 ? a : b);
+    }
     placeHead(to.x, to.z, Math.atan2(nrm.x, nrm.z));
   }
   function syncSit() {
@@ -491,7 +496,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     }
   }
 
-  const onPanel = (h) => !!menu?.isHovering?.(h.index); // pointing at the menu or the keyboard
+  const onPanel = (h) => !!h && !!menu?.isHovering?.(h.index); // pointing at the menu or the keyboard
   // the TV you're sitting at (and the console you're playing on it) stays put: gripping there isn't meant for it
   const seatedAt = (it) => !!sitState && !!it && (it === sitState.sit.tv || it === sitState.sit.console);
   const reach = (h) => { const n = nearest(gripPos(h), NEAR_GRAB); return n && !seatedAt(n.item) ? n : null; };
@@ -601,6 +606,12 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const playEmu = pw?.emu || (sit && sit.kind === 'play' ? sit.console?.emu : null) || null;
     if (pw !== wasPlaying) { playGripSeen = hands.some((h) => h.btn.grip); wasPlaying = pw; if (!pw && !sit) padRelease(); }
     const gunHand = gunUpdate(dt, sit, menuOpen);
+    if (playEmu) { // hold the left stick down: the Save menu
+      saveT = L?.btn.stick && !R?.btn.stick ? saveT + dt : 0; if (!saveT) saveOpened = false;
+      if (saveT > 0.7 && !saveOpened) { saveOpened = true; L.btn.stick = false; toggleMenu('save'); }
+      if (saveOpened) L.btn.stick = false;
+      for (const h of hands) if (h.src && down(h, 'trigger') && onPanel(h)) menu.handleSelect(h.index);
+    } else { saveT = 0; saveOpened = false; }
     if (playEmu) padUpdate(playEmu, (pw || sit.console).system, gunHand);
     else if (padEmu) padRelease();
 
@@ -781,12 +792,12 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
 
     // ---------- hint label (right hand first)
     if (pw) hint = [{ lines: [`Playing ${pw.cart?.game.name || pw.m.name}`, 'A B X Y · triggers L/R · stick clicks Select/Start',
-      (playGripSeen ? 'Let go of the grips to put it down' : 'Squeeze and release a grip to put it down') + (pw.m.kind === 'handheld' ? ' · hold both stick clicks: power off' : '')], h: R || L }];
+      (playGripSeen ? 'Let go of the grips to put it down' : 'Squeeze and release a grip to put it down') + (pw.m.kind === 'handheld' ? ' · hold both stick clicks: power off' : ' · hold left stick: save menu')], h: R || L }];
     else if (sit && [R, L].some((h) => h && (h.holding || h.near?.item || h.target?.item))) {
       const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
       if (lines) hint = [{ lines, h }];
     } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
-    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), seatNow ? 'Hold both grips to stop playing' : 'Hold both grips to stand up'] : ['Watching', `Right stick ←/→ channel · B ${seatNow ? 'stop watching' : 'stand up'}`, 'A pause · X next episode'], h: R || L }];
+    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), `Hold both grips: ${seatNow ? 'stop playing' : 'stand up'} · hold left stick: save menu`] : ['Watching', `Right stick ←/→ channel · B ${seatNow ? 'stop watching' : 'stand up'}`, 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
       for (const h of [R, L]) {
@@ -846,7 +857,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (!menuLoading) menuLoading = import('./vrmenu.js').then((m) => { menu = m.createVRMenu({ THREE, renderer, scene, camera, data: menuData }); return menu; }).catch((e) => { console.warn('[xr] VR menu unavailable', e); menuLoading = null; return null; });
     return menuLoading;
   }
-  function toggleMenu() { if (menu) { menu.toggle(); const h = handBy('left'); pulse(h?.src, 0.3, 20); } }
+  function toggleMenu(tab) { if (menu) { menu.toggle(tab); const h = handBy('left'); pulse(h?.src, 0.3, 20); } }
   function setComfort(key, value, announce) {
     settings[key] = value; saveSettings();
     if (key === 'vrSeated') { applyRig(); if (announce) api.toast(value ? 'Seated mode on: you stand 50 cm taller.' : 'Seated mode off.'); }
@@ -955,6 +966,14 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   return {
     get on() { return on; },
     get target() { return target; }, pointing,
+    /** Hands for the other player to see: l, r (and n: the gun, g: which hand has it, d: where it's aimed). */
+    handPoses(pack) {
+      const out = {}, p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+      for (const h of hands) { if (!h.src) continue; h.grip.matrixWorld.decompose(p, q, s); out[h.hand === 'left' ? 'l' : 'r'] = pack(p, q);
+        if (prop?.group.visible && h.model && !h.model.visible || (prop?.group.visible && !h.model && h.gunPoint)) { out.n = pack(prop.group.position, prop.group.quaternion); out.g = h.hand === 'left' ? 'l' : 'r'; }
+        if (h.gunPoint) out.d = h.gunPoint.toArray().map((n) => +n.toFixed(3)); }
+      return out;
+    },
     update, attach, drop: (item) => drop(item), boot, enter, webFocus,
     libraryReady: () => { libKnown = true; libStatus(); },
     exit: () => session?.end(),

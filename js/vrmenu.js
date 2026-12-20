@@ -109,7 +109,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   const kb = new Panel(1.0, 0.44, 1001); // keyboard for web pages on the TVs
   let kbOn = null, kbShift = false, kbSym = false, kbHover = new Set();
   let open_ = false, tab = 'games', status = '', sysFilter = '', chipOff = 0, refreshT = 0;
-  const scroll = { games: 0, live: 0, room: 0, web: 0 };
+  const scroll = { games: 0, live: 0, room: 0, web: 0, save: 0 };
   let hoverIds = new Set();
   const toasts = [];
 
@@ -143,6 +143,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   /* ---------------- drawing ---------------- */
   const TABS = [['games', 'Games'], ['live', 'Live TV'], ['web', 'Web'], ['room', 'Room'], ['comfort', 'Comfort'], ['exit', 'Exit VR']];
+  const tabs = () => { const t = safe(() => data.game?.(), null) ? [['save', 'Save'], ...TABS.filter(([id]) => id !== 'web')] : TABS; if (!t.some(([id]) => id === tab)) tab = 'games'; return t; }; // while a game is on, its Save tab takes the Web tab's place
   const LIST_ROWS = 5, ROW_H = 66;
 
   function frame(g, p) {
@@ -154,14 +155,16 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   }
 
   function drawTabs(g, p) {
-    g.font = FONT(800, 28);
+    const TABS = tabs();
+    let size = 28; const wide = () => { g.font = FONT(800, size); return TABS.reduce((n, [, l]) => n + g.measureText(l).width + 16, 0) + 16 + 6 * (TABS.length - 1); };
+    while (wide() > p.W && size > 18) size--;
     const pad = 8, gap = 6, avail = p.W - pad * 2 - gap * (TABS.length - 1);
     const ws = TABS.map(([, l]) => g.measureText(l).width + 16);
     const extra = Math.max(0, (avail - ws.reduce((a, b) => a + b, 0)) / TABS.length);
     let x = pad;
     TABS.forEach(([id, label], i) => {
       const w = ws[i] + extra;
-      p.button('tab:' + id, x, 8, w, 52, label, () => { tab = id; redraw(); }, { style: 'tab', selected: tab === id, size: 28 });
+      p.button('tab:' + id, x, 8, w, 52, label, () => { tab = id; redraw(); }, { style: 'tab', selected: tab === id, size });
       x += w + gap;
     });
   }
@@ -292,9 +295,14 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     drawList(g, p, 'web', rows, '', w.note || '');
   }
 
+  function drawSave(g, p) {
+    const s = safe(() => data.game(), null); if (!s) return;
+    drawList(g, p, 'save', s.rows.map((r) => ({ label: r.label, sub: r.sub, fn: () => { close(); safe(() => r.fn()); } })), '', `${s.name}. ${s.note}`);
+  }
+
   function drawRoom(g, p) {
-    const styles = safe(() => data.roomStyles() || [], []);
-    drawList(g, p, 'room', styles.map((s) => ({ label: s.name, sub: s.active ? '✓ Active' : '', active: !!s.active, fn: () => { if (!s.active) safe(() => data.setRoomStyle(s.id)); } })),
+    const styles = safe(() => data.roomStyles() || [], []), players = safe(() => data.players?.() || [], []);
+    drawList(g, p, 'room', [...players.map((r) => ({ label: r.label, sub: r.sub, fn: () => { close(); safe(() => r.fn()); } })), ...styles.map((s) => ({ label: s.name, sub: s.active ? '✓ Active' : '', active: !!s.active, fn: () => { if (!s.active) safe(() => data.setRoomStyle(s.id)); } }))],
       'No room styles installed.', 'Changing the room reloads the page. Press "Back to VR" after it loads.');
   }
 
@@ -339,6 +347,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   menu.draw = (g, p) => {
     frame(g, p);
     drawTabs(g, p);
+    if (tab === 'save') return drawSave(g, p);
     if (tab === 'games') drawGames(g, p);
     else if (tab === 'live') drawLive(g, p);
     else if (tab === 'room') drawRoom(g, p);
@@ -506,7 +515,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   return {
     open, close,
-    toggle() { if (open_) close(); else open(); },
+    toggle(to) { if (open_) close(); else { if (to) tab = to; open(); } },
     isOpen: () => open_,
     update, handleSelect, toast, setStatus, dispose,
     /** Extra: true while controller `index`'s ray is on the open menu (hide your own laser / skip grab hints). */
