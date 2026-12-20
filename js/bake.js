@@ -84,7 +84,7 @@ for (const C of [THREE.MeshStandardMaterial, THREE.MeshPhysicalMaterial]) {
 export function shellMat(m) { const c = m.clone(); c.defines = { ...c.defines, RD_SHELL: '' }; return c; }
 
 // ---------------------------------------------------------------- what the room is made of
-const avg = new Map();
+const avg = new WeakMap();
 function texColor(t) { // the average colour of a picture
   const img = t?.image; if (!img) return null; if (avg.has(t)) return avg.get(t);
   let c = null;
@@ -94,9 +94,9 @@ function texColor(t) { // the average colour of a picture
 const colorOf = (m) => { const c = texColor(m.map) || [1, 1, 1], k = m.color; return k ? [c[0] * k.r, c[1] * k.g, c[2] * k.b] : c; };
 const pack = (c) => 1 + ((Math.min(31, Math.round(c[0] * 31)) << 10) | (Math.min(31, Math.round(c[1] * 31)) << 5) | Math.min(31, Math.round(c[2] * 31)));
 
-async function voxelize({ scene, skip, boxes }) {
+async function voxelize({ scene, skip, boxes, most = 5 }) { // most: ms of work at a time
   const grid = new Uint16Array(NG[0] * NG[1] * NG[2]); let slice = performance.now();
-  const rest = async () => { if (performance.now() - slice > 5) { await new Promise((r) => setTimeout(r, 4)); slice = performance.now(); } };
+  const rest = async () => { if (performance.now() - slice > most) { await new Promise((r) => setTimeout(r, 4)); slice = performance.now(); } };
   const put = (x, y, z, c) => { x = Math.floor((x + 4) * RES); y = Math.floor(y * RES); z = Math.floor((z + 3.5) * RES); if (x >= 0 && y >= 0 && z >= 0 && x < NG[0] && y < NG[1] && z < NG[2]) grid[x + NG[0] * (y + NG[1] * z)] = c; };
   const list = [], walk = (o) => { if (!o.visible || o.userData.noBake || skip?.(o)) return; if (o.isMesh && o.geometry?.attributes.position) { const m = Array.isArray(o.material) ? o.material[0] : o.material; if (m && (m.isMeshStandardMaterial || m.name === 'rd-screen') && !(m.transparent && m.opacity < 0.6)) list.push([o, pack(m.isMeshStandardMaterial ? colorOf(m) : [0.02, 0.02, 0.02])]); } for (const c of o.children) walk(c); };
   walk(scene);
@@ -131,48 +131,55 @@ export function createBake({ renderer, scene, skip, boxes, room, windowAt }) {
   };
   async function bake() {
     if (busy) { again = true; return; } busy = true;
-    const t = performance.now(), grid = await voxelize({ scene, skip, boxes }); stats.vox = Math.round(performance.now() - t);
+    try {
+    const t = performance.now(), grid = await voxelize({ scene, skip, boxes, most: renderer.xr.isPresenting ? 2 : 5 }); stats.vox = Math.round(performance.now() - t);
     worker = worker || new Worker(new URL('./bakeworker.js', import.meta.url));
     const r = room(), w = windowAt?.();
     const out = await new Promise((res) => { worker.onmessage = (e) => res(e.data); worker.onerror = (e) => { console.warn('[light]', e.message); res(null); }; worker.postMessage({ id: ++id, grid, n: NG, res: RES, size: SIZE, probes: PROBES, atlas: ATLAS, lights: lamps(), window: w, ambient: [0.035, 0.032, 0.031], target: 2.5, albedo: { 0: colorOf(r.floor), 1: colorOf(r.ceiling), 2: colorOf(r.wall), wain: colorOf(r.wainscot || r.wall), wainH: r.wainscot ? r.wainH : 0 } }, [grid.buffer]); });
-    if (out) { stats.ms = out.ms; stats.gain = +out.gain.toFixed(2); stats.count++; await fadeTo(out); ready = true; faces = 0; }
+    if (out) { stats.ms = out.ms; stats.gain = +out.gain.toFixed(2); stats.count++; await fadeTo(out.steps); ready = true; if (!warm) await warmUp(); if (!pictured || !renderer.xr.isPresenting) faces = 0; } // (in the headset the first picture will do)
+    } catch (e) { console.warn('[light]', e); }
     busy = false; if (again) { again = false; bake(); }
   }
   let cur = null;
   const tex3 = (d) => { const t = new THREE.Data3DTexture(d, ...PROBES); t.format = THREE.RGBAFormat; t.type = THREE.HalfFloatType; t.minFilter = t.magFilter = THREE.LinearFilter; t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping; t.needsUpdate = true; return t; };
-  async function fadeTo(o) {
+  async function fadeTo(steps) { // (blended by the worker)
     if (!cur) {
-      const m = new THREE.DataTexture(o.map, ATLAS.w, ATLAS.h, THREE.RGBAFormat, THREE.HalfFloatType); m.minFilter = m.magFilter = THREE.LinearFilter; m.needsUpdate = true;
-      cur = { map: m, v0: tex3(o.v0), v1: tex3(o.v1) }; U.rdMap.value = m; U.rdV0.value = cur.v0; U.rdV1.value = cur.v1; return;
+      const [map, v0, v1] = steps[steps.length - 1], m = new THREE.DataTexture(map, ATLAS.w, ATLAS.h, THREE.RGBAFormat, THREE.HalfFloatType); m.minFilter = m.magFilter = THREE.LinearFilter; m.needsUpdate = true;
+      cur = [m, tex3(v0), tex3(v1)]; U.rdMap.value = m; U.rdV0.value = cur[1]; U.rdV1.value = cur[2]; return;
     }
-    const from = ['map', 'v0', 'v1'].map((k) => cur[k].image.data.slice()), F = THREE.DataUtils.fromHalfFloat, H = THREE.DataUtils.toHalfFloat, N = 4;
-    for (let s = 1; s <= N; s++) { // a few soft steps rather than a jump
-      ['map', 'v0', 'v1'].forEach((k, i) => { const d = cur[k].image.data, a = from[i], b = o[k]; if (s === N) d.set(b); else for (let j = 0; j < d.length; j++) if (a[j] !== b[j]) d[j] = H(F(a[j]) + (F(b[j]) - F(a[j])) * s / N); cur[k].needsUpdate = true; });
-      await new Promise((r) => setTimeout(r, 60));
-    }
+    for (const step of steps) { step.forEach((d, i) => { cur[i].image.data = d; cur[i].needsUpdate = true; }); await new Promise((r) => setTimeout(r, 60)); }
   }
   /** Something big moved: light the room again, once things have settled. */
   function soon(ms = 900) { clearTimeout(timer); timer = setTimeout(bake, ms); }
 
   // ---- a small picture of the room in all directions, for shiny things. One side per frame, after the light is done.
   const cubeRT = new THREE.WebGLCubeRenderTarget(128, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
-  const cube = new THREE.CubeCamera(0.1, 20, cubeRT); cube.position.set(0, 1.35, 0); let faces = 6, hide = null;
+  const cube = new THREE.CubeCamera(0.1, 20, cubeRT); cube.position.set(0, 1.35, 0); let faces = 6, hide = null, warm = false, pictured = false;
+  async function warmUp() { // the picture needs its own version of every shader: have them built in the background, not in the middle of a frame
+    warm = true; const rt = renderer.getRenderTarget(); let p = null;
+    try { renderer.setRenderTarget(cubeRT, 0); p = renderer.compileAsync(scene, cube.children[0]); } catch (e) { console.warn('[light]', e); } finally { renderer.setRenderTarget(rt); }
+    await Promise.race([p, new Promise((r) => setTimeout(r, 4000))]); await new Promise((r) => setTimeout(r, 500));
+  }
   function captureFace() {
     if (cube.coordinateSystem !== renderer.coordinateSystem) { cube.coordinateSystem = renderer.coordinateSystem; cube.updateCoordinateSystem(); }
     cube.updateMatrixWorld(true);
-    const rt = renderer.getRenderTarget(), xr = renderer.xr.enabled, tm = renderer.toneMapping, g = U.rdGain.value, on = U.rdTVon.value.clone(), hidden = (hide?.() || []).filter((o) => o.visible);
+    const rt = renderer.getRenderTarget(), xr = renderer.xr.enabled, tm = renderer.toneMapping, g = U.rdGain.value, shown = U.rdCube.value, on = U.rdTVon.value.clone(), hidden = (hide?.() || []).filter((o) => o.visible);
+    try {
     renderer.xr.enabled = false; renderer.toneMapping = THREE.NoToneMapping; U.rdCube.value = black.texture; U.rdGain.value = 1; U.rdTVon.value.set(0, 0); hidden.forEach((o) => { o.visible = false; });
     cubeRT.texture.generateMipmaps = faces === 5; renderer.setRenderTarget(cubeRT, faces); renderer.render(scene, cube.children[faces]);
+    } finally {
     renderer.setRenderTarget(rt); renderer.xr.enabled = xr; renderer.toneMapping = tm; U.rdGain.value = g; U.rdTVon.value.copy(on); hidden.forEach((o) => { o.visible = true; });
-    faces++; U.rdCube.value = faces >= 6 ? cubeRT.texture : U.rdCube.value;
+    U.rdCube.value = shown; faces++;
+    }
+    if (faces >= 6) { U.rdCube.value = cubeRT.texture; pictured = true; }
   }
 
   // ---- the light of the TVs: the average colour of what's on them, mixed on the graphics chip
   const avgMat = new THREE.ShaderMaterial({
-    uniforms: { map: { value: null }, mode: { value: 0 }, time: { value: 0 }, k: { value: 1 } }, transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
+    uniforms: { raw: { value: 0 }, map: { value: null }, mode: { value: 0 }, time: { value: 0 }, k: { value: 1 } }, transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
     vertexShader: 'void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }',
-    fragmentShader: `uniform sampler2D map; uniform float mode, time, k; float r(float x){ return fract(sin(x * 91.17) * 4375.85); }
-      void main(){ vec3 c = vec3(0.0); if (mode < 0.5) c = vec3(0.0); else if (mode < 1.5) c = vec3(0.34, 0.37, 0.42) * (0.8 + 0.4 * r(floor(time * 24.0))); else if (mode < 2.5) { for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++) c += texture2D(map, (vec2(float(x), float(y)) + 0.5) / 5.0).rgb; c /= 25.0; c = c * 1.15 + 0.01; } else c = vec3(0.05, 0.12, 0.55); gl_FragColor = vec4(c, k); }`,
+    fragmentShader: `uniform sampler2D map; uniform float mode, time, k, raw; float r(float x){ return fract(sin(x * 91.17) * 4375.85); }
+      void main(){ vec3 c = vec3(0.0); if (mode < 0.5) c = vec3(0.0); else if (mode < 1.5) c = vec3(0.34, 0.37, 0.42) * (0.8 + 0.4 * r(floor(time * 24.0))); else if (mode < 2.5) { for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++) c += texture2D(map, (vec2(float(x), float(y)) + 0.5) / 5.0).rgb; c /= 25.0; if (raw > 0.5) c = pow(c, vec3(2.2)); c = c * 1.15 + 0.01; } else c = vec3(0.05, 0.12, 0.55); gl_FragColor = vec4(c, k); }`,
   });
   const avgScene = new THREE.Scene(), avgCam = new THREE.Camera(), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), avgMat); quad.frustumCulled = false; avgScene.add(quad);
   const slots = [null, null], _p = new THREE.Vector3(), _q = new THREE.Vector3(); let last = 0, cleared = false;
@@ -184,15 +191,15 @@ export function createBake({ renderer, scene, skip, boxes, room, windowAt }) {
     for (const tv of want) if (!slots.includes(tv)) { const i = slots.indexOf(null); slots[i] = tv; tv._fresh = true; }
     if (!slots[0] && !slots[1]) { U.rdTVon.value.set(0, 0); return; }
     const rt = renderer.getRenderTarget(), xr = renderer.xr.enabled, ac = renderer.autoClear; renderer.xr.enabled = false; renderer.autoClear = false;
-    for (let i = 0; i < 2; i++) {
+    try { for (let i = 0; i < 2; i++) {
       const tv = slots[i]; U.rdTVon.value.setComponent(i, tv ? 1 : 0); if (!tv) continue;
       const s = tv.m.screen, u = s.material.uniforms, area = tv.m.sw * tv.m.sh * tv.scale * tv.scale;
       s.getWorldPosition(U.rdTVp.value[i]); U.rdTVn.value[i].copy(_q.set(0, 0, 1).transformDirection(s.matrixWorld));
-      avgMat.uniforms.map.value = u.map.value; avgMat.uniforms.mode.value = u.mode.value; avgMat.uniforms.time.value = now / 1000 + i; avgMat.uniforms.k.value = tv._fresh ? 1 : 1 - Math.exp(-dt / 90); tv._fresh = false;
+      avgMat.uniforms.map.value = u.map.value; avgMat.uniforms.raw.value = u.map.value?.isVideoTexture ? 1 : 0; /* (a video's colours arrive undecoded) */ avgMat.uniforms.mode.value = u.mode.value; avgMat.uniforms.time.value = now / 1000 + i; avgMat.uniforms.k.value = tv._fresh ? 1 : 1 - Math.exp(-dt / 90); tv._fresh = false;
       tvLight.viewport.set(i, 0, 1, 1); tvLight.scissor.set(i, 0, 1, 1); tvLight.scissorTest = true; renderer.setRenderTarget(tvLight); renderer.render(avgScene, avgCam);
       U.rdTVn.value[i].multiplyScalar(Math.min(2.6, 1.6 * Math.sqrt(area) + area) * (2.4 + 2.2 * (1 - Math.min(1, U.rdGain.value)))); // its size goes along in the length
     }
-    renderer.setRenderTarget(rt); renderer.xr.enabled = xr; renderer.autoClear = ac;
+    } finally { renderer.setRenderTarget(rt); renderer.xr.enabled = xr; renderer.autoClear = ac; }
   }
   return { bake, soon, stats, updateTVs, tvLight, get ready() { return ready; }, get busy() { return busy; }, set gain(g) { U.rdGain.value = g; }, set hide(f) { hide = f; }, step() { if (ready && faces < 6) captureFace(); }, recapture() { faces = 0; } };
 }

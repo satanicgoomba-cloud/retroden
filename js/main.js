@@ -2009,7 +2009,7 @@ function surprise(list, gun = false) {
 const stateTimes = new Map();
 async function findStates(cart) {
   const base = 'https://retroden.invalid/state/' + encodeURIComponent(`${cart.system}-${cart.game.name}`), out = {};
-  try { const c = await caches.open('retroden-saves-v1'); for (const s of [1, 2, 3, 'auto']) { const r = await c.match(base + (s === 1 ? '' : '/' + s)); if (r) out[s] = +(r.headers.get('x-at') || 0); } } catch {}
+  try { const c = await caches.open('retroden-saves-v1'); for (const s of [1, 2, 3, 'auto', 'before']) { const r = await c.match(base + (s === 1 ? '' : '/' + s)); if (r) out[s] = +(r.headers.get('x-at') || 0); } } catch {}
   stateTimes.set(cart.key, out); return out;
 }
 const when = (t) => { if (!t) return 'Saved'; const d = new Date(t), hm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return d.toDateString() === new Date().toDateString() ? hm : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + hm; };
@@ -2645,11 +2645,12 @@ function gameMenu() {
   const emu = con?.emu; if (!emu) return null;
   const name = con.cart?.game.name || con.m.name, mac = emu instanceof StreamedGame && !emu.peer;
   if (emu.slots) { // runs in this browser: three slots, one kept by itself, and fast-forward
-    const st = stateTimes.get(con.cart?.key) || {}, two = together.peer || pads.list().length > 1; if (con.cart && Date.now() - (gameMenu.at || 0) > 900) { gameMenu.at = Date.now(); findStates(con.cart); }
+    const known = stateTimes.get(con.cart?.key), st = known || {}, wait = () => toast('One moment: looking for your saved states.', false, 1500), two = together.peer || pads.list().length > 1; if (con.cart && Date.now() - (gameMenu.at || 0) > 900) { gameMenu.at = Date.now(); findStates(con.cart); }
     return { name, note: 'The spot where you switch a game off is kept by itself.', rows: [
       { label: 'Fast-forward', sub: emu.fast ? 'On' : 'Off', fn: () => { emu.setFast(!emu.fast); toast(emu.fast ? 'Fast-forward on.' : 'Normal speed.', false, 1500); } },
+      ...[1, 2, 3].flatMap((n) => [{ label: `Save in slot ${n}`, sub: !known ? 'Checking…' : n in st ? 'Replaces ' + when(st[n]) : 'Empty', fn: () => (known ? emu.saveState(n) : wait()) }, { label: `Load slot ${n}`, sub: !known ? 'Checking…' : n in st ? when(st[n]) : 'Empty', fn: () => (!known ? wait() : n in st ? emu.loadState(n) : toast(`Slot ${n} is empty.`)) }]),
       ...('auto' in st ? [{ label: 'Go back to where you left off', sub: when(st.auto), fn: () => emu.loadState('auto') }] : []),
-      ...[1, 2, 3].flatMap((n) => [{ label: `Save in slot ${n}`, sub: n in st ? 'Replaces ' + when(st[n]) : 'Empty', fn: () => emu.saveState(n) }, ...(n in st ? [{ label: `Load slot ${n}`, sub: when(st[n]), fn: () => emu.loadState(n) }] : [])]),
+      ...('before' in st ? [{ label: '…and the time before', sub: when(st.before), fn: () => emu.loadState('before') }] : []),
       ...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []),
       { label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }] };
   }

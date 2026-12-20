@@ -86,7 +86,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   const lineGeo = () => new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
   const hands = [0, 1].map((index) => {
     const ctrl = renderer.xr.getController(index), grip = renderer.xr.getControllerGrip(index);
-    scene.add(ctrl); scene.add(grip);
+    scene.add(ctrl); scene.add(grip); for (const o of [ctrl, grip]) o.userData.noBake = o.userData.noMirror = true;
     const laser = new THREE.Line(lineGeo(), new THREE.LineBasicMaterial({ color: 0x37c6ff, transparent: true, opacity: 0.8, depthTest: false }));
     laser.renderOrder = 7; laser.visible = false; laser.frustumCulled = false; scene.add(laser);
     const dot = new THREE.Mesh(new THREE.SphereGeometry(0.008, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false }));
@@ -355,7 +355,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (prop) prop.group.visible = !!h && !heldGun;
     for (const x of hands) if (x.model) x.model.visible = x !== h;
     if (!h) { api.releaseGun(); return null; }
-    if (!heldGun && !prop) { prop = api.makeGun(); scene.add(prop.group); }
+    if (!heldGun && !prop) { prop = api.makeGun(); prop.group.userData.noBake = prop.group.userData.noMirror = true; scene.add(prop.group); }
     const m = heldGun ? heldGun.holding.m : prop, g = m.group;
     if (heldGun && g.parent !== scene) scene.attach(g);
     kick = Math.max(0, kick - dt * 9);

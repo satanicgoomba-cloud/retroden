@@ -644,7 +644,7 @@ export function makeTurntable() {
   // tonearm
   const pivot = new THREE.Group(); pivot.position.set(0.16, 0.095, -0.11); pivot.name = 'arm'; g.add(pivot);
   cyl(0.022, 0.026, 0.03, metal(0x2a2a2a), 0, 0.015, 0, pivot);
-  const arm = new THREE.Group(); arm.position.y = 0.04; pivot.add(arm);
+  const arm = new THREE.Group(); arm.name = 'tonearm'; arm.position.y = 0.04; pivot.add(arm);
   const tube = cyl(0.004, 0.004, 0.25, metal(0xd8d8de, 0.2), 0, 0, 0.125, arm, 10); tube.rotation.x = Math.PI / 2;
   box(0.016, 0.01, 0.03, plastic(0x111111), 0, -0.006, 0.255, arm);
   cyl(0.014, 0.014, 0.03, metal(0x444444), 0, 0, -0.03, arm).rotation.x = Math.PI / 2;

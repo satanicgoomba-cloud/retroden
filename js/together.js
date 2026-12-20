@@ -29,7 +29,7 @@ function makeAvatar(scene, color, name) {
   const tagTex = M.canvasTex(512, 128, (g, w, h) => { g.clearRect(0, 0, w, h); g.fillStyle = 'rgba(5,4,7,0.8)'; g.beginPath(); g.roundRect ? g.roundRect(6, 20, w - 12, 88, 30) : g.rect(6, 20, w - 12, 88); g.fill(); g.fillStyle = '#' + new THREE.Color(color).lerp(new THREE.Color(0xffffff), 0.25).getHexString(); g.font = '700 50px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(name, w / 2, 66, w - 50); }, 'tag-' + color + name);
   const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: tagTex, transparent: true, depthWrite: false })); tag.scale.set(0.34, 0.085, 1);
   const dot = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 8), new THREE.MeshBasicMaterial({ color: 0x37a0ff, depthTest: false })); dot.renderOrder = 8; dot.visible = false;
-  group.add(head, ...hands, gun.group, tag, dot); group.visible = false; scene.add(group);
+  group.add(head, ...hands, gun.group, tag, dot); group.visible = false; group.userData.noBake = group.userData.noMirror = true; scene.add(group);
   group.traverse((o) => { o.raycast = () => {}; }); // rays go through the other player
   const want = new Map(), parts = { h: head, l: hands[0], r: hands[1], n: gun.group };
   return {

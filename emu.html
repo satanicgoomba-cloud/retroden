@@ -217,18 +217,30 @@ notification_show_remap_load = "false"
   async function loadState(slot = 1) { // 'last': the newest of them all
     try {
       const c = await caches.open(STATES); let r = null;
-      if (slot === 'last') { for (const s of [1, 2, 3, 'auto']) { const x = await c.match(stateKey(s)); if (x && (!r || +(x.headers.get('x-at') || 0) > +(r.headers.get('x-at') || 0))) r = x; } } else r = await c.match(stateKey(slot));
+      if (slot === 'last') { for (const s of [1, 2, 3, 'auto', 'before']) { const x = await c.match(stateKey(s)); if (x && (!r || +(x.headers.get('x-at') || 0) > +(r.headers.get('x-at') || 0))) r = x; } } else r = await c.match(stateKey(slot));
       if (!r) return say('No saved state yet (F2 saves one)');
-      gm().loadState(new Uint8Array(await r.arrayBuffer())); begun = Date.now(); say('State loaded');
+      gm().loadState(new Uint8Array(await r.arrayBuffer())); begun = Date.now(); goingOn = true; say('State loaded');
     } catch (e) { say('Could not load the state'); }
   }
   // Where you left off is kept by itself: when a game is switched off, and every two minutes if that takes no noticeable time.
-  const autosave = () => (begun && Date.now() - begun > 30000 ? saveState('auto', true) : Promise.resolve()); // (not from the title screen, over a good one)
-  setInterval(() => { if (saveCost < 12 && (window.__active || manual())) autosave(); }, 120000);
+  // A title screen mustn't replace a good one: if there is one already, a fresh start has to run for three minutes first,
+  // and the one it replaces stays as 'before'.
+  let goingOn = false, replaced = false;
+  async function autosave() {
+    const c = await caches.open(STATES), old = await c.match(stateKey('auto')), went = Date.now() - begun;
+    if (!begun || went < (old && !goingOn ? 180000 : 30000)) return;
+    if (old && !goingOn && !replaced) await c.put(stateKey('before'), old); replaced = true;
+    await saveState('auto', true);
+  }
+  setInterval(() => { if (saveCost < 12 && (window.__active || manual())) autosave().catch(() => {}); }, 120000);
   function fast(on) { // (the core then runs on timers instead of the frame clock, in VR too)
     try { gm().setFastForwardRatio(3); gm().toggleFastForward(on ? 1 : 0); } catch {}
   }
-  async function flush() { try { await autosave(); } catch {} try { gm().saveSaveFiles(); gm().FS.syncfs(false, () => post({ type: 'flushed' })); } catch { post({ type: 'flushed' }); } }
+  async function flush() { // in-game saves first: they matter most
+    try { gm().saveSaveFiles(); await new Promise((r) => gm().FS.syncfs(false, r)); } catch {}
+    try { await autosave(); } catch {}
+    post({ type: 'flushed' });
+  }
   let storing = false; // written to storage too, so switching the headset off doesn't lose them
   setInterval(() => { try { if (window.EJS_emulator && window.EJS_emulator.started && !storing) { gm().saveSaveFiles(); storing = true; gm().FS.syncfs(false, () => { storing = false; }); } } catch {} }, 20000);
   window.addEventListener('keydown', (e) => {
@@ -240,9 +252,9 @@ notification_show_remap_load = "false"
     if (d.type === 'input') { try { gm().simulateInput(d.player || 0, d.index, d.value); } catch {} }
     if (d.type === 'gun') aimGun(d);
     if (d.type === 'swap') trade(d.on);
-    if (d.type === 'reset') { try { gm().restart(); say('Reset'); } catch {} }
+    if (d.type === 'reset') { try { gm().restart(); begun = Date.now(); goingOn = replaced = false; say('Reset'); } catch {} }
     if (d.type === 'saveState') saveState(d.slot);
-    if (d.type === 'autosave') autosave();
+    if (d.type === 'autosave') autosave().catch(() => {});
     if (d.type === 'fast') fast(d.on);
     if (d.type === 'loadState') loadState(d.slot);
     if (d.type === 'flush') flush();

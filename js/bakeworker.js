@@ -103,6 +103,9 @@ function blur(a, w, h, times) {
   return a;
 }
 
+let before = null, wide = null; // the last light, to blend from: the room fades to the new one instead of jumping
+function floats() { if (wide) return wide; wide = new Float32Array(65536); for (let i = 0; i < 65536; i++) { const e = (i >> 10) & 31, f = i & 1023, v = e ? 2 ** (e - 15) * (1 + f / 1024) : 2 ** -14 * (f / 1024); wide[i] = i & 0x8000 ? -v : v; } return wide; }
+function between(a, b, k) { const F = floats(), o = new Uint16Array(a.length); for (let i = 0; i < a.length; i++) { if (a[i] === b[i]) { o[i] = a[i]; continue; } const v = F[a[i]] + (F[b[i]] - F[a[i]]) * k; o[i] = v < 0 ? half(-v) | 0x8000 : half(v); } return o; }
 onmessage = ({ data: m }) => {
   const t0 = performance.now();
   G = m.grid; [NX, NY, NZ] = m.n; RES = m.res; SX = NX / RES; SY = m.size[1]; SZ = NZ / RES; shellAlb = m.albedo; win = m.window;
@@ -169,5 +172,7 @@ onmessage = ({ data: m }) => {
   SURF.forEach(({ w, h }, s) => { for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) { const j = (u + w * v) * 3, k = (at[s][0] + u + AW * (at[s][1] + v)) * 4; map[k] = half(shellE[s][j]); map[k + 1] = half(shellE[s][j + 1]); map[k + 2] = half(shellE[s][j + 2]); map[k + 3] = one1; } });
   const v0 = new Uint16Array(PX * PY * PZ * 4), v1 = new Uint16Array(PX * PY * PZ * 4); const neg = (v) => (v < 0 ? half(-v) | 0x8000 : half(v));
   for (let i = 0; i < PX * PY * PZ; i++) { const j = i * 6, lum = P[j] * 0.3 + P[j + 1] * 0.55 + P[j + 2] * 0.15 + 1e-4; for (let c = 0; c < 3; c++) { v0[i * 4 + c] = half(P[j + c]); v1[i * 4 + c] = neg(P[j + 3 + c] / lum); } v0[i * 4 + 3] = v1[i * 4 + 3] = one1; }
-  postMessage({ id: m.id, map, v0, v1, mean, gain, ms: Math.round(performance.now() - t0) }, [map.buffer, v0.buffer, v1.buffer]);
+  const now = [map, v0, v1], steps = before ? [0.25, 0.5, 0.75].map((k) => now.map((b, i) => between(before[i], b, k))) : [];
+  before = now.map((a) => a.slice()); steps.push(now);
+  postMessage({ id: m.id, steps, mean, gain, ms: Math.round(performance.now() - t0) }, steps.flat().map((a) => a.buffer));
 };
