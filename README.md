@@ -41,6 +41,7 @@ WASD move · mouse look · Shift run · C crouch · **Click** pick up / place / 
 - **Offline:** Tab → Games → *Save offline* keeps a ROM in browser storage so it loads instantly; games under 128 MB are kept automatically after the first play.
 - **Browser cores (default):** RetroArch's libretro cores (via EmulatorJS) run inside the page, one per console, so every TV can show a live game at once. Keyboard or gamepad; only the console you're sitting at gets input.
 - **Native RetroArch:** Settings → *Run games with* → Native. The helper launches `/Applications/RetroArch.app` with your installed cores and the room captures its window onto the TV.
+- **Arcade:** put FBNeo zips in `ROMs/Arcade` and keep their short names (`ptblank.zip`); the emulator knows a game only by that name, and RetroDen shows the real title. Some boards need a BIOS zip beside them, for example `neogeo.zip` for Neo Geo, `namcoc75.zip` for Point Blank, `cchip.zip` for Operation Wolf. RetroDen tells you which. Select is the coin slot (left stick click in VR). Light gun games get the gun; the second button (right A in VR) is grenades or bombs.
 - Some systems need BIOS files (Sega CD, Saturn, PS1 for best compatibility).
 
 ## Records (Spotify)

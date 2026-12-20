@@ -72,7 +72,22 @@
     const r = c.getBoundingClientRect(); // (the core counts in canvas pixels, whatever the page's size is)
     c.dispatchEvent(new MouseEvent(type, { bubbles: false, cancelable: true, button: 0, clientX: Math.trunc(r.left) + x * c.width, clientY: Math.trunc(r.top) + y * c.height }));
   }
+  // An arcade gun is the core's pointer plus player 1's first button; a pull stays in for a few frames, however short it was.
+  const press = (index, v) => { try { window.EJS_emulator.gameManager.simulateInput(0, index, v); } catch {} };
+  let reloading = 0;
+  function aimArcade({ x, y, pull, off, reload }) {
+    if (off) {
+      mouse('mousemove', -0.1, -0.1);
+      if (pulled) { pulled = false; press(0, 0); }
+      if (reload && !reloading) { press(8, 1); reloading = setTimeout(() => { reloading = 0; press(8, 0); }, 100); }
+      return;
+    }
+    mouse('mousemove', x, y);
+    if (pull && !pulled) { pulled = true; pulledAt = performance.now(); press(0, 1); }
+    else if (!pull && pulled && !letGo) letGo = setTimeout(() => { letGo = 0; pulled = false; press(0, 0); }, Math.max(0, pulledAt + 60 - performance.now()));
+  }
   function aimGun({ x, y, pull }) {
+    if (q.get('gun') === 'arcade') return aimArcade(arguments[0]);
     if (pulled && !pull && !letGo) letGo = setTimeout(() => { letGo = 0; pulled = false; mouse('mouseup', x, y); }, Math.max(0, pulledAt + 80 - performance.now()));
     if (!letGo) mouse('mousemove', x, y); // the shot lands where it was aimed
     if (pull && !pulled) { pulled = true; pulledAt = performance.now(); mouse('mousedown', x, y); }
@@ -85,13 +100,14 @@
     menacer: { core: 'Genesis Plus GX', port: 2, device: 516, opts: { genesis_plus_gx_gun_input: 'touchscreen' } },
     scope: { core: 'Snes9x', port: 2, device: 260, opts: { snes9x_lightgun_mode: 'Touchscreen' } },
     zapper: { core: 'FCEUmm', port: 2, device: 258, opts: { fceumm_zapper_mode: 'touchscreen' } },
+    arcade: { core: 'FinalBurn Neo', port: 1, device: 6, opts: { 'fbneo-lightgun-crosshair-emulation': 'always show' } },
   };
   const gun = GUNS[q.get('gun')];
   function plugGun() {
     const ej = window.EJS_emulator, start = ej.startGame;
     ej.startGame = function () {
       try {
-        const FS = this.gameManager.FS, ext = q.get('ext');
+        const FS = this.gameManager.FS, ext = romFile ? '' : q.get('ext');
         // the core tells a Master System game from a Genesis one by the end of its file name
         if (ext && !this.fileName.toLowerCase().endsWith('.' + ext)) { const name = this.fileName + '.' + ext; FS.rename('/' + this.fileName, '/' + name); this.fileName = name; }
         const cfg = '/home/web_user/.config/retroarch/retroarch.cfg', dir = '/retroden-remaps';
@@ -107,7 +123,23 @@ notification_show_remap_load = "false"
       return r;
     };
   }
-  window.EJS_ready = () => { if (gun) plugGun(); post({ type: 'ready' }); };
+  // ---- arcade games: the core finds a game by its zip's name, and its BIOS and parent zips have to sit beside it
+  const romFile = q.get('file'), extra = JSON.parse(q.get('extra') || '[]');
+  if (romFile) { // a newer arcade core than the stable EmulatorJS has, pinned to one build. It runs fine in this version.
+    const at = 'https://cdn.emulatorjs.org/4.3.0-pre/data/cores/';
+    window.EJS_paths = { 'fbneo-wasm.data': at + 'fbneo-wasm.data', 'fbneo-legacy-wasm.data': at + 'fbneo-legacy-wasm.data', 'fbneo.json': at + 'reports/fbneo.json' };
+  }
+  function nameRom() {
+    const ej = window.EJS_emulator; ej.checkCoreCompatibility = () => {};
+    const base = ej.getBaseFileName, load = ej.downloadRom;
+    ej.getBaseFileName = function (force) { return force && !this.started ? romFile : base.call(this, force); };
+    ej.downloadRom = async function () {
+      const got = Promise.all(extra.map(async ([name, url]) => { const r = await fetch(url); if (!r.ok) throw new Error(`${name}: ${r.status}`); return [name, new Uint8Array(await r.arrayBuffer())]; }));
+      await load.call(this);
+      try { for (const [name, data] of await got) this.gameManager.FS.writeFile('/' + name, data); } catch (e) { console.warn('arcade files', e); }
+    };
+  }
+  window.EJS_ready = () => { if (romFile) nameRom(); if (gun) plugGun(); post({ type: 'ready' }); };
   window.EJS_onGameStart = () => {
     const tryCanvas = (n = 0) => {
       const c = document.querySelector('#game canvas');

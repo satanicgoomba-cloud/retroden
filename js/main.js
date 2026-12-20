@@ -12,6 +12,7 @@ import { setupXR } from './xr.js';
 import * as GD from './gdrive.js';
 import { createShelf, spineMesh } from './shelf.js';
 import * as LG from './lightgun.js';
+import * as ARC from './arcade.js';
 import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
@@ -922,6 +923,7 @@ function ejectCart(con, toHand = true) {
   return cart;
 }
 
+const arcadeZips = new Map(); // every zip in the Arcade folder, BIOS files included: rom id → game
 async function powerConsole(con, on) {
   if (on === con.on) return;
   if (on && !con.cart) { toast('No game inserted — put a cartridge or disc in first.'); return; }
@@ -956,14 +958,22 @@ async function powerConsole(con, on) {
       toast(`${r.core ? 'RetroArch (' + r.core + ')' : 'Emulator'} started. Choose its window to show it on the screen.`, false, 7000);
       try { const nat = await captureWindowTexture(); if (con.on) con.native = nat; else nat.stop(); } catch { toast('No window selected. The game is still running in its own window.', true); }
     } else {
+      let extra = [];
+      if (g.rom) { // the arcade board's BIOS and the game this one is a variant of go in next to it
+        const { stop, warn } = g.ext === '7z' ? { stop: 'Arcade games have to be .zip files; this one is a .7z.' } : ARC.problem(g.rom, arcadeZips);
+        if (warn) toast(warn, true, 9000);
+        if (stop) { toast(stop, true, 9000); con.on = false; con.m.led.material.emissiveIntensity = 0; markDirty(); return; }
+        const { need, also } = ARC.companions(g.rom);
+        extra = await Promise.all([...need, ...also].filter((id) => arcadeZips.has(id)).map(async (id) => [id + '.' + arcadeZips.get(id).ext, await romSource(arcadeZips.get(id))]));
+      }
       const romUrl = await romSource(g);
       if (!con.on) return;
       const gun = cart.gun?.gun && (!cart.gun.pad || con.wantGun || inRange()) ? cart.gun : null;
       con.emu = new EmuInstance({
-        core: gun ? gun.core : sys.core, gun: gun?.gun, ext: g.ext || extOf(g.file || ''), romUrl, name: `${con.cart.system}-${g.name}`,
+        core: gun ? gun.core : sys.core, gun: gun?.gun, ext: g.ext || extOf(g.file || ''), romUrl, reload: gun?.reload, rom: g.rom && `${g.rom}.${g.ext || 'zip'}`, extra, name: `${con.cart.system}-${g.name}`,
         onExit: () => exitSit(),
         onToast: (t) => toast(t, false, 2000),
-        onStart: () => { if ((sit && sit.console === con) || playingWith() === con) con.emu.setGamepad(true); if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) autoCache(g); },
+        onStart: () => { if ((sit && sit.console === con) || playingWith() === con) con.emu.setGamepad(true); if (sit && sit.console === con) con.emu.setActive(true); if (settings.autoCacheRoms) { autoCache(g); if (g.rom) for (const [n] of extra) { const z = arcadeZips.get(ARC.romId(n)); if (z) autoCache(z); } } },
       });
     }
   } else {
@@ -1093,7 +1103,7 @@ function createCart(game, system) {
   const { group, labelMesh } = HW.makePackageMedia(system, genericLabelMat(system)) || M.makeMediaObject(sys, genericLabelMat(system));
   let key = 'cart:' + (game.file || game.name);
   for (let n = 2; items.some((x) => x.key === key); n++) key = `cart:${game.file || game.name}#${n}`; // e.g. the same ROM dropped twice
-  const cart = { kind: 'cart', key, system, game, group, labelMesh, dims: group.userData.dims, home: null, gun: LG.gunFor(system, game.name) };
+  const cart = { kind: 'cart', key, system, game, group, labelMesh, dims: group.userData.dims, home: null, gun: game.rom ? ARC.arcadeGun(game.rom) : LG.gunFor(system, game.name) };
   return registerItem(cart);
 }
 
@@ -1695,7 +1705,12 @@ async function buildWorld() {
   for (const s of library.systems) {
     const system = systemForFolder(s.folder, s.games[0]?.ext);
     if (!system) { toast(`Unknown system folder "${s.folder}" — rename it (e.g. NES, SNES, N64, Genesis, PS1).`, true, 7000); continue; }
-    for (const g of s.games) {
+    let list = s.games;
+    if (system === 'arcade') { // short zip names → titles; BIOS zips aren't games
+      await ARC.loadArcade(); const a = ARC.sortArcade(list); list = a.games;
+      for (const [id, g] of a.zips) { g.url = helper.file('games', g.file); arcadeZips.set(id, g); }
+    }
+    for (const g of list) {
       g.url = helper.file('games', g.file);
       const c = createCart(g, system);
       addSpine(c);
@@ -1808,13 +1823,19 @@ async function buildWorld() {
 
 // ============================================================ drag & drop ROMs (no helper needed)
 addEventListener('dragover', (e) => e.preventDefault());
-addEventListener('drop', (e) => {
+addEventListener('drop', async (e) => {
   e.preventDefault();
-  for (const f of e.dataTransfer.files) {
+  const files = [...e.dataTransfer.files];
+  if (files.some((f) => /\.(zip|7z)$/i.test(f.name))) await ARC.loadArcade();
+  for (const f of files) {
     const ext = f.name.split('.').pop().toLowerCase();
     const system = systemForExt(ext);
     if (!system) { toast(`Don’t know which system “${f.name}” is for.`, true); continue; }
     const g = { name: f.name.replace(/\.[^.]+$/, ''), ext, url: URL.createObjectURL(f), file: null };
+    if (system === 'arcade') {
+      g.rom = ARC.romId(f.name); arcadeZips.set(g.rom, g); g.name = ARC.title(g.rom) || g.name;
+      if (ARC.isBoard(g.rom)) { toast(`${f.name} is ready for the arcade games that need it (this session only).`); continue; }
+    }
     const c = createCart(g, system); addSpine(c); games.push(c);
     const dp = new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.42, 0.55); dp.y = groundAt(dp);
     placeAt(c, dp, Math.PI);

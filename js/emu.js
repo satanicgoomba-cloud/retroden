@@ -25,7 +25,7 @@ window.addEventListener('message', (e) => {
 });
 
 export class EmuInstance {
-  constructor({ core, romUrl, name, gun, ext, onExit, onStart, onToast }) {
+  constructor({ core, romUrl, name, gun, ext, rom, extra, reload, onExit, onStart, onToast }) {
     this.gun = gun || '';
     this.id = 'emu' + ++seq;
     this.onExit = onExit; this.onStart = onStart; this.onToast = onToast;
@@ -34,6 +34,9 @@ export class EmuInstance {
     f.className = 'emu-frame';
     f.allow = 'autoplay; gamepad; fullscreen';
     f.src = `emu.html?id=${this.id}&core=${encodeURIComponent(core)}&rom=${encodeURIComponent(romUrl)}&name=${encodeURIComponent(name)}${gun ? `&gun=${gun}&ext=${encodeURIComponent(ext || '')}` : ''}`;
+    // arcade: the zip must keep its own name, and its BIOS and parent zips go in beside it
+    if (rom) f.src += `&file=${encodeURIComponent(rom)}&extra=${encodeURIComponent(JSON.stringify(extra || []))}`;
+    if (gun === 'arcade') { this.tip = 'Trigger shoots · left stick click: coin · right stick click: Start'; this.aimOff = () => { if (this._off) return; this._off = true; this.send({ type: 'gun', off: true, reload: !!reload }); }; }
     document.getElementById('emu-host').appendChild(f);
     this.frame = f;
     instances.set(this.id, this);
@@ -86,7 +89,7 @@ export class EmuInstance {
   send(m) { try { this.frame.contentWindow.postMessage({ ...m, to: 'retroden-emu' }, '*'); } catch {} }
   input(index, value, player = 0) { this.send({ type: 'input', index, value, player }); }
   /** Light gun: aim at x, y of the picture (0…1 from the top left), trigger pulled or not. */
-  aim(x, y, pull) { this.send({ type: 'gun', x, y, pull: !!pull }); }
+  aim(x, y, pull) { this._off = false; this.send({ type: 'gun', x, y, pull: !!pull }); }
   reset() { this.send({ type: 'reset' }); }
   saveState() { this.send({ type: 'saveState' }); }
   loadState() { this.send({ type: 'loadState' }); }
