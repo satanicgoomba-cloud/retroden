@@ -182,6 +182,7 @@ notification_show_remap_load = "false"
   }
   window.EJS_ready = () => { if (romFile) nameRom(); else nameSave(); if (gun) plugGun(); post({ type: 'ready' }); };
   window.EJS_onGameStart = () => {
+    begun = Date.now();
     const tryCanvas = (n = 0) => {
       const c = document.querySelector('#game canvas');
       if (c && c.width > 0) post({ type: 'started' });
@@ -199,7 +200,7 @@ notification_show_remap_load = "false"
   }, 150);
   // ---- saves: in-game saves persist in EmulatorJS's own storage; save states go to Cache Storage
   const STATES = 'retroden-saves-v1';
-  const stateKey = () => 'https://retroden.invalid/state/' + encodeURIComponent(window.EJS_gameName);
+  const stateKey = (slot) => 'https://retroden.invalid/state/' + encodeURIComponent(window.EJS_gameName) + (slot && slot !== 1 ? '/' + slot : ''); // slots 1-3, and 'auto'
   const gm = () => window.EJS_emulator && window.EJS_emulator.gameManager;
   const say = (t) => { try { window.EJS_emulator.displayMessage(t); } catch {} post({ type: 'toast', text: t }); };
   let traded = false; const pressed = new Map(); // players 1 and 2 can trade controllers, whoever the buttons come from
@@ -208,15 +209,26 @@ notification_show_remap_load = "false"
     if (!g.__plain) { const plain = g.__plain = g.simulateInput.bind(g); g.simulateInput = (p, i, v) => { const to = traded && p < 2 ? 1 - p : p; if (v) pressed.set(to + ':' + i, [to, i]); else pressed.delete(to + ':' + i); plain(to, i, v); }; }
     for (const [p, i] of pressed.values()) g.__plain(p, i, 0); pressed.clear(); traded = !!on;
   }
-  async function saveState() {
-    try { const st = gm().getState(); const c = await caches.open(STATES); await c.put(stateKey(), new Response(st)); say('State saved'); }
-    catch (e) { say('This system cannot save states'); }
+  let begun = 0, saveCost = 0;
+  async function saveState(slot = 1, quiet = false) {
+    try { const t = performance.now(), st = gm().getState(); saveCost = performance.now() - t; const c = await caches.open(STATES); await c.put(stateKey(slot), new Response(st, { headers: { 'x-at': String(Date.now()) } })); if (!quiet) say(slot === 1 ? 'State saved' : 'Saved in slot ' + slot); }
+    catch (e) { if (!quiet) say('This system cannot save states'); }
   }
-  async function loadState() {
-    try { const c = await caches.open(STATES); const r = await c.match(stateKey()); if (!r) return say('No saved state yet (F2 saves one)'); gm().loadState(new Uint8Array(await r.arrayBuffer())); say('State loaded'); }
-    catch (e) { say('Could not load the state'); }
+  async function loadState(slot = 1) { // 'last': the newest of them all
+    try {
+      const c = await caches.open(STATES); let r = null;
+      if (slot === 'last') { for (const s of [1, 2, 3, 'auto']) { const x = await c.match(stateKey(s)); if (x && (!r || +(x.headers.get('x-at') || 0) > +(r.headers.get('x-at') || 0))) r = x; } } else r = await c.match(stateKey(slot));
+      if (!r) return say('No saved state yet (F2 saves one)');
+      gm().loadState(new Uint8Array(await r.arrayBuffer())); begun = Date.now(); say('State loaded');
+    } catch (e) { say('Could not load the state'); }
   }
-  function flush() { try { gm().saveSaveFiles(); gm().FS.syncfs(false, () => post({ type: 'flushed' })); } catch { post({ type: 'flushed' }); } }
+  // Where you left off is kept by itself: when a game is switched off, and every two minutes if that takes no noticeable time.
+  const autosave = () => (begun && Date.now() - begun > 30000 ? saveState('auto', true) : Promise.resolve()); // (not from the title screen, over a good one)
+  setInterval(() => { if (saveCost < 12 && (window.__active || manual())) autosave(); }, 120000);
+  function fast(on) { // (the core then runs on timers instead of the frame clock, in VR too)
+    try { gm().setFastForwardRatio(3); gm().toggleFastForward(on ? 1 : 0); } catch {}
+  }
+  async function flush() { try { await autosave(); } catch {} try { gm().saveSaveFiles(); gm().FS.syncfs(false, () => post({ type: 'flushed' })); } catch { post({ type: 'flushed' }); } }
   let storing = false; // written to storage too, so switching the headset off doesn't lose them
   setInterval(() => { try { if (window.EJS_emulator && window.EJS_emulator.started && !storing) { gm().saveSaveFiles(); storing = true; gm().FS.syncfs(false, () => { storing = false; }); } } catch {} }, 20000);
   window.addEventListener('keydown', (e) => {
@@ -229,8 +241,10 @@ notification_show_remap_load = "false"
     if (d.type === 'gun') aimGun(d);
     if (d.type === 'swap') trade(d.on);
     if (d.type === 'reset') { try { gm().restart(); say('Reset'); } catch {} }
-    if (d.type === 'saveState') saveState();
-    if (d.type === 'loadState') loadState();
+    if (d.type === 'saveState') saveState(d.slot);
+    if (d.type === 'autosave') autosave();
+    if (d.type === 'fast') fast(d.on);
+    if (d.type === 'loadState') loadState(d.slot);
     if (d.type === 'flush') flush();
   });
   window.addEventListener('error', (e) => post({ type: 'error', message: String(e.message || e) }));

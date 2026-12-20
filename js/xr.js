@@ -863,6 +863,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function toggleMenu(tab) { if (menu) { menu.toggle(tab); const h = handBy('left'); pulse(h?.src, 0.3, 20); } }
   function setComfort(key, value, announce) {
     settings[key] = value; saveSettings();
+    if (key === 'vrSharp') api.toast('The picture changes the next time you enter VR.');
     if (key === 'vrSeated') { applyRig(); if (announce) api.toast(value ? 'Seated mode on: you stand 50 cm taller.' : 'Seated mode off.'); }
   }
 
@@ -891,6 +892,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     try {
       // one request (it needs the user's gesture); pick the floor space on that session before handing it to three
       s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+      renderer.xr.setFramebufferScaleFactor(+settings.vrSharp || 1);
       let type = 'local-floor';
       try { await s.requestReferenceSpace('local-floor'); } catch { type = 'local'; }
       renderer.xr.setReferenceSpaceType(type); refType = type;

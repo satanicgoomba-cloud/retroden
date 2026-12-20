@@ -178,6 +178,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     const lines = status ? wrapLines(g, status, tw, 2) : wrapLines(g, text || '', tw, 2);
     g.fillStyle = status ? C.amber : C.mute;
     lines.forEach((l, i) => g.fillText(l, 18, y0 + 2 + i * 32));
+    if (lines.length < 2) { const now = safe(() => data.clock?.(), ''); if (now) { g.fillStyle = C.mute; g.font = FONT(600, 24); g.fillText(now, 18, y0 + 38); } }
     if (hasArrows) {
       p.button('up', p.W - 128, y0 + 4, 56, 56, '▲', () => scrollBy(list.key, -(list.rows - 1), list.total, list.rows), { size: 28 });
       p.button('down', p.W - 66, y0 + 4, 56, 56, '▼', () => scrollBy(list.key, list.rows - 1, list.total, list.rows), { size: 28 });
@@ -192,7 +193,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     if (changed) redraw();
   }
 
-  const GUNS = '*guns', FAVS = '*favs', RECENT = '*recent'; // not systems
+  const GUNS = '*guns', FAVS = '*favs', RECENT = '*recent', DICE = '*dice'; // not systems
   let query = '', kbMine = false;
   function gameList() {
     const all = safe(() => data.games() || [], []);
@@ -208,7 +209,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   function drawGames(g, p) {
     const { all, systems, list, guns } = gameList();
     // system chips (paged with ‹ ›)
-    const chips = [['*find', query ? `“${query}”` : 'Search'], ['', 'All'], [RECENT, 'Recent'], [FAVS, '★'], ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
+    const chips = [['*find', query ? `“${query}”` : 'Search'], ['', 'All'], [RECENT, 'Recent'], [FAVS, '★'], ...(list.length > 1 ? [[DICE, '🎲']] : []), ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
     chipOff = Math.min(chipOff, Math.max(0, chips.length - 1));
     g.font = FONT(600, 28);
     const cy = 70, ch = 46, left = 16 + 46, right = p.W - 16 - 46;
@@ -217,7 +218,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       const [sys, label] = chips[i];
       const w = Math.min(260, g.measureText(label).width + 30);
       if (x + w > right && shown) break;
-      p.button('chip:' + sys, x, cy, Math.min(w, right - x), ch, label, () => { scroll.games = 0; if (sys === '*find') find(); else { sysFilter = sys; if (!sys) query = ''; redraw(); } }, { style: 'chip', selected: sys === '*find' ? !!query || kbMine : sysFilter === sys, size: 28 });
+      p.button('chip:' + sys, x, cy, Math.min(w, right - x), ch, label, () => { scroll.games = 0; if (sys === '*find') find(); else if (sys === DICE) { close(); safe(() => data.surprise(list, sysFilter === GUNS)); } else { sysFilter = sys; if (!sys) query = ''; redraw(); } }, { style: 'chip', selected: sys === '*find' ? !!query || kbMine : sysFilter === sys, size: 28 });
       x += w + 6; shown++;
     }
     const moreRight = chipOff + shown < chips.length;
@@ -246,7 +247,8 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       g.fillStyle = C.text; g.font = FONT(700, 28);
       g.fillText(fitText(g, cart.game?.name || cart.key, bx - 92), 28, y + 1);
       g.fillStyle = C.cyan; g.font = FONT(500, 26);
-      g.fillText(fitText(g, safe(() => data.systemLabel(cart.system), cart.system) || cart.system, bx - 92), 28, y + 31);
+      const played = safe(() => data.played?.(cart), '');
+      g.fillText(fitText(g, (safe(() => data.systemLabel(cart.system), cart.system) || cart.system) + (played ? ` · ${played} played` : ''), bx - 92), 28, y + 31);
       p.button('take:' + cart.key, bx, y + 6, btnW, ROW_H - 18, 'Take', () => { close(); safe(() => data.takeGame(cart)); }, { size: 28 });
       p.button('play:' + cart.key, bx + btnW + 8, y + 6, btnW, ROW_H - 18, 'Play', () => { close(); safe(() => data.playGame(cart, sysFilter === GUNS)); }, { style: 'primary', size: 28 });
     }
@@ -336,12 +338,13 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       ['Snap angle', 'vrSnapDeg', [[30, '30°'], [45, '45°'], [90, '90°']]],
       ['Move with', 'vrMoveDir', [['head', 'Head'], ['hand', 'Hand']]],
       ['Seated mode', 'vrSeated', [[false, 'Off'], [true, 'On']]],
+      ['Picture', 'vrSharp', [[0.8, 'Fast'], [1, 'Normal'], [1.2, 'Sharp']]],
       ['Gun: aim up/down', 'gunPitch', 'step'],
       ['Gun: aim left/right', 'gunYaw', 'step'],
       ['Gun: aiming dot', 'gunDot', [[true, 'On'], [false, 'Off']]],
       ['Gun: vibration', 'gunRumble', [[0, 'Off'], [0.5, 'Soft'], [1, 'Full']]],
     ];
-    const top = 70, rh = 49, bw = 92, gap = 6, def = { vrSeated: false, gunDot: true, gunRumble: 1 };
+    const top = 68, rh = 44, bw = 92, gap = 6, def = { vrSharp: 1, vrSeated: false, gunDot: true, gunRumble: 1 };
     rows.forEach(([label, key, opts], r) => {
       const y = top + r * rh, dim = key === 'vrSnapDeg' && s.vrTurn === 'smooth';
       rr(g, 16, y, p.W - 32, rh - 5, 10); g.fillStyle = C.row; g.fill();

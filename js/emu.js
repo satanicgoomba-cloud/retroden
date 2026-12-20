@@ -102,10 +102,14 @@ export class EmuInstance {
   /** Players 1 and 2 trade controllers. */
   setSwap(on) { this.swapped = !!on; this.send({ type: 'swap', on: !!on }); }
   reset() { this.send({ type: 'reset' }); }
-  saveState() { this.send({ type: 'saveState' }); }
-  loadState() { this.send({ type: 'loadState' }); }
+  saveState(slot = 1) { this.send({ type: 'saveState', slot }); }
+  loadState(slot = 1) { this.send({ type: 'loadState', slot }); } // 1-3, 'auto' or 'last' (the newest)
+  autosave() { this.send({ type: 'autosave' }); }
+  get slots() { return true; }
+  /** Three times the speed, for long talks and grinding. */
+  setFast(on) { this.fast = !!on; this.send({ type: 'fast', on: this.fast }); }
   // write in-game saves to storage before the core is torn down
-  flush() { return new Promise((res) => { this._flushed = res; this.send({ type: 'flush' }); setTimeout(res, 1200); }); }
+  flush() { return new Promise((res) => { this._flushed = res; this.send({ type: 'flush' }); setTimeout(res, 2500); }); }
   get emulator() { try { return this.frame.contentWindow.EJS_emulator; } catch { return null; } }
   updateAspect() {
     if (manual && this.canvas) this.aspect = this.canvas.width / this.canvas.height || 4 / 3;

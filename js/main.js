@@ -23,7 +23,7 @@ import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
 const $ = (s) => document.querySelector(s);
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // ============================================================ helper (local Drive bridge)
 const helper = {
@@ -506,7 +506,7 @@ function homePads(con, force) { // controllers rest in front of their console
     if (Math.abs(top - conY) > 0.05) { lp.set(side * (0.03 + pad.width * (row + 0.5) + row * 0.03), 0.3, d / 2 + 0.1); con.group.localToWorld(wp.copy(lp)); }
     wp.y = groundAt(wp);
     pad.group.position.copy(wp); pad.group.rotation.set(0, con.group.rotation.y + side * 0.2, 0);
-    pad.placed = true;
+    pad.placed = true; pad.homeAt = wp.clone();
   });
 }
 // The console whose game is getting keyboard/gamepad input while you stand in the room:
@@ -564,12 +564,13 @@ function updateSelfScreen(con, now) {
 function emuSelfVolume(con) {
   const d = con.group.getWorldPosition(_v1).distanceTo(camera.position);
   const mine = held === con || (sit && sit.console === con);
-  con.emu.setVolume(mine || settings.tvAudio === 'room' ? 1 : sit ? 0.2 * falloff(d, settings.tvRadius) : falloff(d, settings.tvRadius));
+  con.emu.setVolume(loud() * (mine || settings.tvAudio === 'room' ? 1 : sit ? 0.2 * falloff(d, settings.tvRadius) : falloff(d, settings.tvRadius)));
 }
 
 const _camInv = new THREE.Quaternion(), _rel = new THREE.Vector3();
 function falloff(d, radius) { return Math.pow(Math.max(0, Math.min(1, 1 - (d - 1) / Math.max(0.5, radius - 1))), 1.4); }
 
+const loud = () => settings.tvVol ?? 1; // everything that comes out of a TV, a cabinet or a handheld
 function updateTV(tv, now, camPos) {
   const u = tv.m.screen.material.uniforms;
   u.time.value = now / 1000;
@@ -603,6 +604,7 @@ function updateTV(tv, now, camPos) {
   const d = pos.distanceTo(camPos);
   let vol = settings.tvAudio === 'room' ? 1 : falloff(d, settings.tvRadius);
   if (sit) vol = sit.tv === tv ? 1 : vol * 0.2;
+  vol *= loud();
   let pan = 0;
   if (settings.tvAudio === 'spatial' && !(sit && sit.tv === tv)) {
     _rel.copy(pos).sub(camPos).applyQuaternion(_camInv.copy(camera.quaternion).invert());
@@ -1356,6 +1358,14 @@ function remember(item) {
   const recs = (item.kind === 'plug' ? [item.console] : item.kind === 'tv' ? [item, ...modems.filter((m) => tvUnder(m) === item)] : [item]).map(of).filter(Boolean);
   if (recs.length) { moves.push({ recs, name: item.kind === 'plug' ? 'the AV plug' : item.kind === 'cart' ? item.game.name.replace(/\s*[([].*$/, '') : item.name || item.m?.name || item.rec?.name || 'it' }); if (moves.length > 20) moves.shift(); }
 }
+function tidyUp() { // loose games back to the shelves, controllers back to their consoles; one Undo brings it all back
+  const loose = items.filter((i) => !i.held && !i.byPeer && ((i.kind === 'cart' && i.home && !i.inConsole && liveItem(i)) || (i.kind === 'pad' && i.group.parent === scene && i.console && !i.console.held && (i.homeAt ? i.group.position.distanceTo(i.homeAt) > 0.3 : i.group.position.distanceTo(i.console.group.position) > 1.2))));
+  if (!loose.length) return toast('Everything is already in its place.');
+  const before = moves.slice(-19), recs = loose.flatMap((i) => { remember(i); return moves.pop()?.recs || []; });
+  for (const i of loose) { together.touch(i.key); if (i.kind === 'cart') returnHome(i); else homePads(i.console, true); }
+  moves.length = 0; moves.push(...before, { recs, name: loose.length === 1 ? 'it' : `${loose.length} things` }); rebuildTargets(); markDirty();
+  toast(`Put ${loose.length} thing${loose.length === 1 ? '' : 's'} away.`);
+}
 async function undo() {
   for (;;) {
     const m = moves[moves.length - 1]; if (!m) return toast('Nothing to undo.');
@@ -1981,13 +1991,35 @@ function noteGame(con) {
 const recentGames = () => recent.map((k) => games.find((g) => g.key === k)).filter(Boolean);
 const isFav = (c) => favs.has(c.key);
 function toggleFav(c) { favs.has(c.key) ? favs.delete(c.key) : favs.add(c.key); keep('favs', [...favs]); }
+// ---- how long each game has been played, on this device
+const times = kept('time', {}); let timeAt = 0;
+function countTime(now) {
+  if (now - timeAt < 10000) return; const went = Math.min(15, (now - timeAt) / 1000); timeAt = now;
+  const con = playingWith() || (sit?.kind === 'play' ? sit.console : null); if (!con?.on || !con.emu || !con.cart) return;
+  times[con.cart.key] = Math.round((times[con.cart.key] || 0) + went); keep('time', times);
+}
+function played(c) { const m = Math.floor((times[c.key] || 0) / 60); return m < 1 ? '' : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; }
+// ---- a random game: something you haven't just played, if there is one
+function surprise(list, gun = false) {
+  const can = list.filter((c) => !(SYSTEMS[c.system]?.nativeOnly && helper.drive)), fresh = can.filter((c) => !recent.includes(c.key)), from = fresh.length ? fresh : can;
+  if (!from.length) return toast('No games to pick from.', true);
+  const c = from[Math.floor(Math.random() * from.length)]; toast(`Tonight: ${c.game.name.replace(/\s*[([].*$/, '')} (${SYSTEMS[c.system]?.label || c.system})`); return quickPlay(c, gun);
+}
+// ---- the saved states of a game (kept by emu.html): slot → when
+const stateTimes = new Map();
+async function findStates(cart) {
+  const base = 'https://retroden.invalid/state/' + encodeURIComponent(`${cart.system}-${cart.game.name}`), out = {};
+  try { const c = await caches.open('retroden-saves-v1'); for (const s of [1, 2, 3, 'auto']) { const r = await c.match(base + (s === 1 ? '' : '/' + s)); if (r) out[s] = +(r.headers.get('x-at') || 0); } } catch {}
+  stateTimes.set(cart.key, out); return out;
+}
+const when = (t) => { if (!t) return 'Saved'; const d = new Date(t), hm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return d.toDateString() === new Date().toDateString() ? hm : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + hm; };
 let carryOn = null; // what Continue still has to do once you're in the room
 async function renderContinue() {
   const el = $('#continue'), cart = lastGame && games.find((g) => g.key === lastGame.key); if (!el) return;
   el.hidden = !cart || playing_(cart); if (el.hidden) return;
   const name = cart.game.name.replace(/\s*[([].*$/, '');
-  let saved = false; try { saved = !!(await (await caches.open('retroden-saves-v1')).match('https://retroden.invalid/state/' + encodeURIComponent(`${cart.system}-${cart.game.name}`))); } catch {}
-  el.innerHTML = `<button data-c="0">Continue ${esc(name)}</button>${saved ? ' <button data-c="1">…from your saved state</button>' : ''}`;
+  const saved = Object.keys(await findStates(cart)).length > 0;
+  el.innerHTML = `<button data-c="0">Continue ${esc(name)}</button>${saved ? ' <button data-c="1">…where you left off</button>' : ''}`;
   el.querySelectorAll('button').forEach((b) => { b.onclick = () => { carryOn = { state: b.dataset.c === '1', at: Date.now() }; userInteracted = true; const vr = $('#enter-vr'); if (vr && !vr.hidden) vr.click(); else controls.lock(); }; });
 }
 const playing_ = (cart) => !!cart.inConsole?.on;
@@ -1997,7 +2029,7 @@ async function doContinue() {
   const con = lastGame.room === roomId() && items.find((i) => i.key === lastGame.con && consoleAccepts(i.system, cart.system));
   await quickPlay(cart, lastGame.gun, con || null);
   if (!c.state) return;
-  for (let i = 0; i < 80; i++) { const e = cart.inConsole?.emu; if (e?.canvas) { setTimeout(() => e.loadState(), 1500); return; } await new Promise((r) => setTimeout(r, 250)); }
+  for (let i = 0; i < 80; i++) { const e = cart.inConsole?.emu; if (e?.canvas) { setTimeout(() => e.loadState('last'), 1500); return; } await new Promise((r) => setTimeout(r, 250)); }
 }
 
 function renderLibrary() {
@@ -2011,7 +2043,7 @@ function renderLibrary() {
     if (downloading.has(f)) return `<span class="tag" data-prog="${esc(f)}">${Math.round(downloading.get(f) * 100)}%</span>`;
     return offline.has(f) ? `<button data-unoff="${esc(g.key)}" title="Stored in this browser. Click to remove.">✓ Offline</button>` : `<button data-off="${esc(g.key)}" title="Download into this browser so it loads instantly">Save offline</button>`;
   };
-  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-fav="${esc(g.key)}" title="Favourite">${isFav(g) ? '★' : '☆'}</button><button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
+  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}${played(g) ? ` · ${played(g)} played` : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-fav="${esc(g.key)}" title="Favourite">${isFav(g) ? '★' : '☆'}</button><button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
     : `<p class="meta">${helper.ok ? 'No games found. Put ROMs in your Drive folder: <b>' + esc(helper.status?.config.gamesDir) + '</b>/&lt;System&gt;/' : 'Start the helper to load your Drive library, or drag ROM files onto this window.'}</p>`;
   $('#lib-list').querySelectorAll('[data-hold]').forEach((b) => b.onclick = () => { const c = games.find((x) => x.key === b.dataset.hold); if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); toggleMenu(false); });
   $('#lib-list').querySelectorAll('[data-fav]').forEach((b) => b.onclick = () => { toggleFav(games.find((x) => x.key === b.dataset.fav)); renderLibrary(); });
@@ -2020,6 +2052,7 @@ function renderLibrary() {
   $('#lib-list').querySelectorAll('[data-unoff]').forEach((b) => b.onclick = async () => { await removeOffline(games.find((x) => x.key === b.dataset.unoff).game); renderLibrary(); });
   navigator.storage?.estimate?.().then((e) => { const el = $('#lib-storage'); if (el) el.textContent = `Offline storage: ${(e.usage / 1e6).toFixed(0)} MB used of ${(e.quota / 1e9).toFixed(0)} GB`; });
 }
+$('#lib-dice').onclick = () => { const q = $('#lib-search').value.toLowerCase(), sv = $('#lib-system').value; surprise((sv === 'recent' ? recentGames() : games).filter((g) => (!sv || sv === 'recent' || (sv === 'favs' ? isFav(g) : sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)), sv === 'gun'); };
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
 async function quickPlay(cart, wantGun = false, where = null) {
@@ -2574,7 +2607,9 @@ function renderMe() { for (const b of document.querySelectorAll('#q-mic')) b.tex
 function roomRows() {
   return [
     { label: 'Undo the last move', sub: moves.length ? moves[moves.length - 1].name.slice(0, 16) : '', fn: () => undo(), close: true },
+    { label: 'Tidy up', sub: 'Put away', fn: tidyUp, close: true },
     { label: 'Lights', sub: LIGHTS[lightLevel][0], fn: cycleLights },
+    { label: 'TV and game volume', sub: Math.round(loud() * 100) + '%', fn: () => { const n = [1, 0.75, 0.5, 0.25]; settings.tvVol = n[(n.indexOf(loud()) + 1) % n.length]; saveSettings(); } },
     { label: 'Microphone', sub: voice.on ? (voice.state === 'connected' ? 'On · connected' : 'On') : 'Off', fn: () => setVoice(!voice.on) },
     { label: 'Your name', sub: myself().name, type: { get: () => settings.playerName || '', set: (v) => { settings.playerName = v; saveSettings(); clearTimeout(roomRows.t); roomRows.t = setTimeout(() => together.rename(), 700); } } },
     { label: 'Your colour', sub: COLORS[settings.playerColor || 0][0], fn: () => { settings.playerColor = ((settings.playerColor || 0) + 1) % COLORS.length; saveSettings(); together.rename(); } },
@@ -2597,6 +2632,7 @@ function statusRows() {
     ...(s?.version ? [{ label: 'Helper', ok: !older(s.version, NEED_HELPER), value: older(s.version, NEED_HELPER) ? `${s.version}: updates itself to ${NEED_HELPER} within 30 minutes while nobody plays` : s.version }] : []),
     ...(miss ? [{ label: 'Mac games', ok: !miss.length, value: miss.length ? 'Missing on the Mac: ' + miss.join(', ') : 'Wii, arcade and web TVs are ready' }] : []),
     { label: 'Games', ok: games.length > 0, value: `${games.length} in the library, ${offline.size} stored here` },
+    { label: 'Frame rate', ok: fps.now ? fps.now > (xr.on ? 65 : 50) : undefined, value: fps.now ? `${fps.now} a second${xr.on ? ' in the headset' : ''}` : 'Measuring…' },
     { label: 'Player 2', value: p ? `${p.name} is here` : together.paired ? 'Reconnecting…' : 'Nobody has joined' },
     { label: 'Voice chat', value: !voice.on ? 'Your microphone is off' : voice.state === 'connected' ? 'Connected' : p ? 'Connecting…' : 'On, waiting for a second player' },
     { label: 'Last problem', ok: last ? false : undefined, value: last ? `${new Date(last.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${last.msg}` : 'None' },
@@ -2608,6 +2644,15 @@ function gameMenu() {
   if (!con) { let bd = 5; for (const tv of tvs) { const c = onConsole(tv), d = tv.group.position.distanceTo(camera.position); if (c?.emu && d < bd) { bd = d; con = c; } } }
   const emu = con?.emu; if (!emu) return null;
   const name = con.cart?.game.name || con.m.name, mac = emu instanceof StreamedGame && !emu.peer;
+  if (emu.slots) { // runs in this browser: three slots, one kept by itself, and fast-forward
+    const st = stateTimes.get(con.cart?.key) || {}, two = together.peer || pads.list().length > 1; if (con.cart && Date.now() - (gameMenu.at || 0) > 900) { gameMenu.at = Date.now(); findStates(con.cart); }
+    return { name, note: 'The spot where you switch a game off is kept by itself.', rows: [
+      { label: 'Fast-forward', sub: emu.fast ? 'On' : 'Off', fn: () => { emu.setFast(!emu.fast); toast(emu.fast ? 'Fast-forward on.' : 'Normal speed.', false, 1500); } },
+      ...('auto' in st ? [{ label: 'Go back to where you left off', sub: when(st.auto), fn: () => emu.loadState('auto') }] : []),
+      ...[1, 2, 3].flatMap((n) => [{ label: `Save in slot ${n}`, sub: n in st ? 'Replaces ' + when(st[n]) : 'Empty', fn: () => emu.saveState(n) }, ...(n in st ? [{ label: `Load slot ${n}`, sub: when(st[n]), fn: () => emu.loadState(n) }] : [])]),
+      ...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []),
+      { label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }] };
+  }
   const states = !mac || emu.keeps, two = together.peer || pads.list().length > 1;
   return { name, note: states ? 'One saved state per game.' : 'Save states need a newer helper.',
     rows: [...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []), ...(!states ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(!states && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
@@ -2638,7 +2683,7 @@ const xr = setupXR({
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
       setTimeout(doContinue, 700);
     },
-    onSessionEnd: () => { seated = null; together.enter({ vr: false }); driveEmus(false); if (!sit) showStart(true); },
+    onSessionEnd: () => { for (const c of items) if (c.kind === 'console') c.emu?.autosave?.(); seated = null; together.enter({ vr: false }); driveEmus(false); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2650,6 +2695,7 @@ const xr = setupXR({
       ...shows.map((s, i) => ({ label: `On demand · ${s.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'show:' + i); sitAt(t); } } })),
     ],
     roomStyles: () => [['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([id, name]) => ({ id, name, active: id === (activeRoomStyle()?.id || '') })),
+    surprise, played, clock: () => new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + (battery ? ` · headset ${Math.round(battery.level * 100)}%${battery.charging ? ', charging' : ''}` : ''),
     recent: recentGames, isFav, toggleFav, status: statusRows, roomRows,
     players: () => playerRows(), game: () => gameMenu(),
     setRoomStyle: (id) => { if (together.guest) return toast(`${together.peer?.name || 'The other player'} picks the room while you're visiting.`, true); settings.roomStyle = id; saveSettings(); xr.markReenter(); location.reload(); },
@@ -2701,10 +2747,13 @@ function relight(now) { // shadows follow when something sizeable is moved
 
 // ============================================================ loop
 const clock = new THREE.Clock();
-let labelTick = 0;
+let labelTick = 0, battery = null; navigator.getBattery?.().then((b) => { battery = b; }).catch(() => {});
+const fps = { n: 0, at: 0, now: 0 };
 function frame() {
   const dt = Math.min(0.05, clock.getDelta());
   const now = performance.now();
+  fps.n++; if (now - fps.at > 1000) { fps.now = fps.at && now - fps.at < 3000 ? Math.round(fps.n * 1000 / (now - fps.at)) : 0; fps.n = 0; fps.at = now; }
+  countTime(now);
   if (xr.on) xr.update(dt);
   move(dt); updateSit(dt);
   if (controls.isLocked && !sit) target = pick(); else target = xr.on ? xr.target : null;
@@ -2836,5 +2885,5 @@ function bindDrive() {
   if (helper.mac && (helper.status.features || []).includes('party')) { together.start(); renderPlayers(); }
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, light, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { tidyUp, surprise, times, played, findStates, fps, doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, light, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

@@ -74,11 +74,13 @@ A second headset (or computer) opens the same Wi-Fi address, enters the same 6-d
 
 ## Handy things
 
-- **Continue** on the start screen goes back to your last game on the same TV, from your saved state if you like.
-- **Games tab:** Search (types on the VR keyboard), Recent, and a star for favourites. They're kept on the device you use.
-- **Save states** work in browser games, and since helper 1.11 in arcade and Wii games on the Mac. One per game.
-- **Options tab:** light gun aim correction, aiming dot, vibration strength.
-- **Room tab:** undo the last move (Z on a keyboard), lights (L, or click the stick of the hand holding the TV remote), and Status, which shows whether the Mac answers, the helper's version, what's missing and the last problem.
+- **Continue** on the start screen goes back to your last game on the same TV, from where you left off if you like.
+- **Games tab:** Search (types on the VR keyboard), Recent, a star for favourites, 🎲 for a random game from the list, and how long you've played each one. They're kept on the device you use.
+- **Save states** work in browser games, and since helper 1.11 in arcade and Wii games on the Mac. Browser games have three slots, and the spot where you switch one off is kept by itself (after 30 seconds of play). Games on the Mac have one.
+- **Fast-forward** (Save tab, browser games): three times the speed.
+- **Options tab:** light gun aim correction, aiming dot, vibration strength, and Picture: Fast, Normal or Sharp (used the next time you enter VR).
+- **Room tab:** undo the last move (Z on a keyboard), Tidy up (loose games and controllers go back), TV and game volume, lights (L, or click the stick of the hand holding the TV remote), and Status, which shows whether the Mac answers, the helper's version, what's missing, the frame rate and the last problem.
+- **Light:** the room's light and shadows are worked out once when it loads (js/bake.js), and again a second or two after you move a TV or console, so they cost next to nothing while you play. TVs light the room with the colours on their screen.
 
 ## Sitting down and the TV remote
 
