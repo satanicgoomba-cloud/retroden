@@ -6,6 +6,7 @@ import { createBake } from './bake.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
 import { StreamedGame } from './streamed.js';
+import { controlsFor } from './controls.js';
 import { PeerGame, createSender } from './share.js';
 import { createTogether, joinedRoom, deviceName, COLORS } from './together.js';
 import { createVoice } from './voice.js';
@@ -23,7 +24,7 @@ import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
 const $ = (s) => document.querySelector(s);
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 // ============================================================ helper (local Drive bridge)
 const helper = {
@@ -112,7 +113,7 @@ const texLoader = new THREE.TextureLoader(); texLoader.setCrossOrigin('anonymous
 const loadTex = (url) => new Promise((res) => texLoader.load(url, (t) => { t.colorSpace = THREE.SRGBColorSpace; res(t); }, undefined, () => res(null)));
 const loadImg = (url) => new Promise((res) => { const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => res(i); i.onerror = () => res(null); i.src = url; });
 
-let room, turntable, nowPlayingSpot, bookcases = [];
+let room, turntable, nowPlayingSpot, bookcases = [], sky = 'night'; // sky: the time of day in the window
 // Room styles come from packages ("rooms"); settings.roomStyle is '<package id>:<room key>', '' = Classic.
 const HIDEABLE = ['couch', 'lamp', 'rug', 'posters', 'coffeeTable'];
 let hiddenTops = [];
@@ -140,6 +141,7 @@ async function buildRoom() {
     }));
   }
   room = M.makeRoom(custom, rs);
+  sky = settings.realSky === false ? 'night' : M.skyPhase(); M.setSky(room, sky);
   scene.add(room.group);
   room.group.traverse((o) => { if (o.name === 'floor') surfaces.push(o); });
 
@@ -1792,8 +1794,21 @@ async function loadState() { // newest of the helper's copy and this browser's
   const h = helperRooms() ? await helper.get(stateUrl()).catch(() => null) : null;
   let l = null; try { l = JSON.parse(localStorage.getItem(localKey()) || 'null'); } catch {}
   const ok = (x) => x && Array.isArray(x.items);
-  if (ok(h) && ok(l)) return (l.savedAt || 0) > (h.savedAt || 0) ? l : h;
-  return ok(h) ? h : ok(l) ? l : null;
+  const st = ok(h) && ok(l) ? ((l.savedAt || 0) > (h.savedAt || 0) ? l : h) : ok(h) ? h : ok(l) ? l : null;
+  if (st) for (const o of st.items) for (const k of ['key', 'cart', 'in']) if (typeof o[k] === 'string') o[k] = renamedKey(o[k]);
+  return st;
+}
+/** A game renamed in the library since (helper's .renamed.json): its old key in rooms, recents and play time → the new one. */
+function renamedKey(k) {
+  const map = library?.renamed, m = map && /^cart:(.*?)(#\d+)?$/.exec(k);
+  return m && map[m[1]] ? 'cart:' + map[m[1]] + (m[2] || '') : k;
+}
+function followRenames() {
+  if (!library?.renamed || !Object.keys(library.renamed).length) return;
+  const was = JSON.stringify([recent, [...favs], lastGame, times]);
+  recent = [...new Set(recent.map(renamedKey))]; favs = new Set([...favs].map(renamedKey)); if (lastGame?.key) lastGame.key = renamedKey(lastGame.key);
+  for (const k of Object.keys(times)) { const n = renamedKey(k); if (n !== k) { times[n] = (times[n] || 0) + times[k]; delete times[k]; } }
+  if (JSON.stringify([recent, [...favs], lastGame, times]) !== was) { keep('recent', recent); keep('favs', [...favs]); keep('last', lastGame); keep('time', times); }
 }
 
 // ============================================================ default layout
@@ -2037,7 +2052,8 @@ function renderLibrary() {
   const sysIds = [...new Set(games.map((g) => g.system))];
   if (sel.options.length !== sysIds.length + 4) sel.innerHTML = '<option value="">All systems</option><option value="recent">Recently played</option><option value="favs">★ Favourites</option><option value="gun">Light gun games</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
   const q = $('#lib-search').value.toLowerCase(), sv = sel.value;
-  const list = (sv === 'recent' ? recentGames() : games).filter((g) => (!sv || sv === 'recent' || (sv === 'favs' ? isFav(g) : sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
+  const lately = !sv && !q ? recentGames().slice(0, 5) : [], first = new Set(lately); // All, not searching: the last 5 you played come first
+  const list = (sv === 'recent' ? recentGames() : [...lately, ...games.filter((g) => !first.has(g))]).filter((g) => (!sv || sv === 'recent' || (sv === 'favs' ? isFav(g) : sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
   const offBtn = (g) => {
     const f = g.game.file; if (!f || SYSTEMS[g.system].nativeOnly) return '';
     if (downloading.has(f)) return `<span class="tag" data-prog="${esc(f)}">${Math.round(downloading.get(f) * 100)}%</span>`;
@@ -2639,14 +2655,34 @@ function statusRows() {
   ];
 }
 // ---- the headset's Save menu, for the game you're playing (or the nearest one that's on)
+/** A picture of what's on the TV: into Screenshots beside your games on the Mac, or downloaded without the helper. */
+async function screenshot(con) {
+  const src = con?.emu?.canvas; if (!src?.width) return toast('No picture to take yet.', true);
+  try {
+    const im = await createImageBitmap(src), c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+    c.getContext('2d').drawImage(im, 0, 0); im.close();
+    const png = c.toDataURL('image/png'), name = con.cart?.game.name.replace(/\s*[([].*$/, '') || 'RetroDen';
+    if (helper.mac && (helper.status?.features || []).includes('screenshot')) {
+      const r = await helper.post('/api/screenshot', { name, png });
+      if (!r?.ok) throw new Error(r?.error || 'not saved');
+      return toast(`Screenshot saved on your Mac in ${r.folder}.`, false, 4000);
+    }
+    if (xr.on) return toast('Screenshots in VR need the RetroDen helper on your Mac.', true);
+    const a = document.createElement('a'); a.href = png; a.download = `${name}.png`; a.click();
+    toast('Screenshot downloaded.', false, 3000);
+  } catch (e) { toast('Couldn’t take the screenshot: ' + (e.message || e), true); }
+}
+
 function gameMenu() {
   let con = playingWith() || (sit?.kind === 'play' ? sit.console : null);
   if (!con) { let bd = 5; for (const tv of tvs) { const c = onConsole(tv), d = tv.group.position.distanceTo(camera.position); if (c?.emu && d < bd) { bd = d; con = c; } } }
   const emu = con?.emu; if (!emu) return null;
   const name = con.cart?.game.name || con.m.name, mac = emu instanceof StreamedGame && !emu.peer;
+  const ctl = [...(xr.on && controlsFor(con.system, emu) ? [{ label: 'Controls', sub: 'Show', fn: () => { xr.menu?.close(); xr.showControls(emu, con.system); } }] : []), { label: 'Screenshot', sub: 'Take', fn: () => screenshot(con) }];
   if (emu.slots) { // runs in this browser: three slots, one kept by itself, and fast-forward
     const known = stateTimes.get(con.cart?.key), st = known || {}, wait = () => toast('One moment: looking for your saved states.', false, 1500), two = together.peer || pads.list().length > 1; if (con.cart && Date.now() - (gameMenu.at || 0) > 900) { gameMenu.at = Date.now(); findStates(con.cart); }
     return { name, note: 'The spot where you switch a game off is kept by itself.', rows: [
+      ...ctl,
       { label: 'Fast-forward', sub: emu.fast ? 'On' : 'Off', fn: () => { emu.setFast(!emu.fast); toast(emu.fast ? 'Fast-forward on.' : 'Normal speed.', false, 1500); } },
       ...[1, 2, 3].flatMap((n) => [{ label: `Save in slot ${n}`, sub: !known ? 'Checking…' : n in st ? 'Replaces ' + when(st[n]) : 'Empty', fn: () => (known ? emu.saveState(n) : wait()) }, { label: `Load slot ${n}`, sub: !known ? 'Checking…' : n in st ? when(st[n]) : 'Empty', fn: () => (!known ? wait() : n in st ? emu.loadState(n) : toast(`Slot ${n} is empty.`)) }]),
       ...('auto' in st ? [{ label: 'Go back to where you left off', sub: when(st.auto), fn: () => emu.loadState('auto') }] : []),
@@ -2656,7 +2692,7 @@ function gameMenu() {
   }
   const states = !mac || emu.keeps, two = together.peer || pads.list().length > 1;
   return { name, note: states ? 'One saved state per game.' : 'Save states need a newer helper.',
-    rows: [...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []), ...(!states ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(!states && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
+    rows: [...ctl, ...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []), ...(!states ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(!states && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
 }
 
 // ============================================================ VR (WebXR)
@@ -2730,10 +2766,14 @@ const xr = setupXR({
 });
 xr.boot(); // ?vr=1 / "Back to VR": ask for the session now, while the launch's user activation is fresh (the room loads behind it)
 
+// ============================================================ the window follows the time of day
+const WINDOW_LIGHT = { night: { r: 0.16, g: 0.2, b: 0.42 }, dawn: { r: 0.55, g: 0.42, b: 0.45 }, day: { r: 0.85, g: 0.92, b: 1.05 }, dusk: { r: 0.75, g: 0.42, b: 0.3 } };
+setInterval(() => { const p = settings.realSky === false ? 'night' : M.skyPhase(); if (p !== sky) { sky = p; M.setSky(room, sky); light.soon(); } }, 60000);
+
 // ============================================================ light (js/bake.js)
 const BIG = new Set(['tv', 'console', 'turntable']); // things worth a shadow; small ones are picked up all the time
 const light = createBake({
-  renderer, scene, room: () => room.mats, windowAt: () => (L.window === 'north' ? { s: 2, u0: 4.8, u1: 6.4, v0: 1.05, v1: 2.15, r: 0.16, g: 0.2, b: 0.42 } : { s: 3, u0: 1.6, u1: 3.2, v0: 1.05, v1: 2.15, r: 0.16, g: 0.2, b: 0.42 }),
+  renderer, scene, room: () => room.mats, windowAt: () => ({ ...(L.window === 'north' ? { s: 2, u0: 4.8, u1: 6.4 } : { s: 3, u0: 1.6, u1: 3.2 }), v0: 1.05, v1: 2.15, ...WINDOW_LIGHT[sky] }),
   skip: (o) => o === room.group || o.name === 'shelf-batch' || o.name === 'vrmenu-panel' || (o.userData.item && (o.userData.item.held || !BIG.has(o.userData.item.kind))),
   boxes: () => [...shelf.parked].map((c) => [c.bounds, [0.2, 0.2, 0.21]]),
 });
@@ -2770,6 +2810,7 @@ function frame() {
   updateHardware(now);
   updateTogether(dt, now);
   shelf.update(camera.position);
+  HW.flushCords(); // cables that moved: one draw per colour
   light.updateTVs(tvs, camera.position, now); light.step(); relight(now);
   updateBlow(dt);
   updateTurntable(dt);
@@ -2859,6 +2900,7 @@ function bindDrive() {
     if (GD.inApp() || /OculusBrowser|Quest|Android/i.test(navigator.userAgent)) w.innerHTML = `<b>No library yet.</b> Your games come from the RetroDen folder in your Google Drive: open the menu (Tab) → Settings → Google Drive.${GD.inApp() ? ' Sign in from the Quest Browser and open the app from there.' : ''}`;
     else w.innerHTML = `<b>Can't reach the RetroDen helper.</b> If it's installed on this Mac, open the room from it instead: <a href="${esc(LOCAL_URL)}">${esc(LOCAL_URL)}</a> (browsers like Chrome now block websites from reaching apps on your computer unless you allow "Local network access" for the site). Your room layout follows you there; settings, save states and imported packages are kept separately for each address.<br>Not installed yet? It connects your library (ROMs, TV shows, labels), native RetroArch and the TV browsers. Install it once with this command in Terminal:<code>curl -fsSL ${esc(INSTALL_URL)} | bash</code>Until then you can still drag ROM files onto this window.`;
   }
+  followRenames();
   buildChannels(driveChannelData, driveShowData);
   try { await loadPackages(); } catch (e) { toast('Packages failed to load: ' + e.message, true, 8000); }
   try { await buildRoom(); }
@@ -2886,5 +2928,5 @@ function bindDrive() {
   if (helper.mac && (helper.status.features || []).includes('party')) { together.start(); renderPlayers(); }
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { tidyUp, surprise, times, played, findStates, fps, doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, light, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { screenshot, gameMenu, setSkyNow: (p) => { sky = p; M.setSky(room, p); light.soon(100); }, tidyUp, surprise, times, played, findStates, fps, doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, light, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

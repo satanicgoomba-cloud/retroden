@@ -20,7 +20,7 @@ export function fuse(root, keep = null) {
       if ((keep ? keep.test(c.name) : c.name) || c.isInstancedMesh || c.isSkinnedMesh || c.isLight || !c.visible) { apart.push([c, w, o]); if (c.children.length && !c.isSkinnedMesh) fuse(c, keep); continue; }
       if (c.isMesh) {
         if (!plain(c.material)) { apart.push([c, w, o]); continue; }
-        const mat = c.material.map ? c.material : paint(Math.round(c.material.roughness * 10) / 10, Math.round(c.material.metalness * 5) / 5, c.material.side);
+        const mat = c.material.map ? c.material : paint(Math.round(c.material.roughness * 4) / 4, Math.round(c.material.metalness * 2) / 2, c.material.side) // coarse steps: fewer draws, no visible change on plastic;
         if (!buckets.has(mat)) buckets.set(mat, []); buckets.get(mat).push([c, w]); gone.push(c);
       }
       walk(c, w);

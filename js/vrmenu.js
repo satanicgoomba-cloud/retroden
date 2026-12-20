@@ -107,6 +107,8 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   const menu = new Panel(1.0, 0.9, 1000);
   const toastPanel = new Panel(0.9, 0.44, 1001);
   const kb = new Panel(1.0, 0.44, 1001); // keyboard for web pages on the TVs
+  const cardPanel = new Panel(0.74, 0.56, 1001); cardPanel.mat.opacity = 0; // which button does what, when a game starts
+  let card = null; // { title, rows, age, life }
   let kbOn = null, kbShift = false, kbSym = false, kbHover = new Set();
   let open_ = false, tab = 'games', status = '', sysFilter = '', chipOff = 0, refreshT = 0;
   const scroll = { games: 0, live: 0, room: 0, web: 0, save: 0, status: 0 };
@@ -203,11 +205,13 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     let list = sysFilter === GUNS ? guns : sysFilter === FAVS ? all.filter((c) => data.isFav(c)) : sysFilter === RECENT ? safe(() => data.recent(), []) : sysFilter ? all.filter((c) => c.system === sysFilter) : all;
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length) list = list.filter((c) => { const n = (c.game?.name || '').toLowerCase(); return words.every((w) => n.includes(w)); });
-    return { all, systems, list, guns };
+    let lately = 0; // All, not searching: the last 5 you played come first
+    if (!sysFilter && !words.length) { const r = safe(() => data.recent(), []).slice(0, 5); if (r.length) { const k = new Set(r.map((c) => c.key)); list = [...r, ...list.filter((c) => !k.has(c.key))]; lately = r.length; } }
+    return { all, systems, list, guns, lately };
   }
 
   function drawGames(g, p) {
-    const { all, systems, list, guns } = gameList();
+    const { all, systems, list, guns, lately } = gameList();
     // system chips (paged with ‹ ›)
     const chips = [['*find', query ? `“${query}”` : 'Search'], ['', 'All'], [RECENT, 'Recent'], [FAVS, '★'], ...(list.length > 1 ? [[DICE, '🎲']] : []), ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
     chipOff = Math.min(chipOff, Math.max(0, chips.length - 1));
@@ -248,7 +252,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       g.fillText(fitText(g, cart.game?.name || cart.key, bx - 92), 28, y + 1);
       g.fillStyle = C.cyan; g.font = FONT(500, 26);
       const played = safe(() => data.played?.(cart), '');
-      g.fillText(fitText(g, (safe(() => data.systemLabel(cart.system), cart.system) || cart.system) + (played ? ` · ${played} played` : ''), bx - 92), 28, y + 31);
+      g.fillText(fitText(g, (idx < lately ? '↺ Recently played · ' : '') + (safe(() => data.systemLabel(cart.system), cart.system) || cart.system) + (played ? ` · ${played} played` : ''), bx - 92), 28, y + 31);
       p.button('take:' + cart.key, bx, y + 6, btnW, ROW_H - 18, 'Take', () => { close(); safe(() => data.takeGame(cart)); }, { size: 28 });
       p.button('play:' + cart.key, bx + btnW + 8, y + 6, btnW, ROW_H - 18, 'Play', () => { close(); safe(() => data.playGame(cart, sysFilter === GUNS)); }, { style: 'primary', size: 28 });
     }
@@ -440,6 +444,36 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     if (dirty) toastPanel.redraw();
   }
 
+  /* ---------------- controls card ---------------- */
+  cardPanel.draw = (g, p) => {
+    if (!card) return;
+    rr(g, 3, 3, p.W - 6, p.H - 6, 20); g.fillStyle = C.panel; g.fill(); g.strokeStyle = C.cyan; g.lineWidth = 3; g.stroke();
+    g.textBaseline = 'top'; g.textAlign = 'left'; g.fillStyle = C.amber; g.font = FONT(800, 28);
+    g.fillText(fitText(g, card.title, p.W - 44), 22, 18);
+    const n = card.rows.length, rowH = Math.min(36, (p.H - 110) / Math.max(1, n)), size = Math.round(Math.min(26, rowH - 6));
+    card.rows.forEach(([k, v], i) => {
+      const y = 66 + i * rowH;
+      g.font = FONT(700, size); g.fillStyle = C.mute; g.fillText(fitText(g, k, p.W * 0.52 - 30), 22, y);
+      g.font = FONT(700, size); g.fillStyle = C.text; g.fillText(fitText(g, v, p.W * 0.46 - 22), p.W * 0.52, y);
+    });
+    g.font = FONT(600, 20); g.fillStyle = C.mute; g.fillText(fitText(g, 'Save tab → Controls shows this again', p.W - 44), 22, p.H - 34);
+  };
+  function showCard(title, rows, life = 9) {
+    if (!rows?.length) return;
+    card = { title, rows, age: 0, life };
+    const { p, f } = head(), left = new THREE.Vector3(f.z, 0, -f.x); // place it once, to the left of where you look, so the TV stays clear
+    cardPanel.mesh.position.copy(p).addScaledVector(f, 0.85).addScaledVector(left, 0.5); cardPanel.mesh.position.y = p.y - 0.12;
+    cardPanel.mesh.lookAt(p); cardPanel.mesh.updateMatrixWorld();
+    cardPanel.mesh.visible = true; cardPanel.redraw();
+  }
+  function updateCard(dt) {
+    if (!card) return;
+    card.age += dt;
+    const a = card.age < 0.25 ? card.age / 0.25 : card.age > card.life ? Math.max(0, 1 - (card.age - card.life) / TOAST_FADE) : 1;
+    cardPanel.mat.opacity = a;
+    if (card.age > card.life + TOAST_FADE) { card = null; cardPanel.mesh.visible = false; }
+  }
+
   /* ---------------- open / close ---------------- */
   function open() {
     const { p, f } = head();
@@ -482,7 +516,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   /* ---------------- per-frame ---------------- */
   function update(dt, controllers) {
     dt = Math.min(Math.max(dt || 0, 0), 0.1);
-    updateToasts(dt);
+    updateToasts(dt); updateCard(dt);
     if (!open_ && !kbOn) { hideRays(); return; }
     refreshT += dt;
     if (open_ && refreshT > 1) { refreshT = 0; menu.redraw(hoverIds); } // pick up data changes (library loading, etc.)
@@ -543,7 +577,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   function dispose() {
     close();
-    menu.dispose(); kb.dispose(); toastPanel.dispose();
+    menu.dispose(); kb.dispose(); toastPanel.dispose(); cardPanel.dispose(); card = null;
     for (const st of rays.values()) {
       scene.remove(st.line, st.dot);
       st.line.geometry.dispose(); st.line.material.dispose(); st.dot.geometry.dispose(); st.dot.material.dispose();
@@ -557,7 +591,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     press: (id) => { const b = [...(kbOn ? kb.buttons : []), ...menu.buttons].find((x) => x.id === id); b?.fn?.(); return !!b; }, ids: () => [...(kbOn ? kb.buttons : []), ...menu.buttons].map((b) => b.id),
     toggle(to) { if (open_) close(); else { if (to) tab = to; open(); } },
     isOpen: () => open_,
-    update, handleSelect, toast, setStatus, dispose,
+    update, handleSelect, toast, setStatus, dispose, showCard, hideCard: () => { if (card) card.life = Math.min(card.life, card.age); },
     /** Extra: true while controller `index`'s ray is on the open menu (hide your own laser / skip grab hints). */
     isHovering: (index) => !!((open_ || kbOn) && rays.get(index)?.hit),
     keyboard, keyboardOpen: () => !!kbOn,

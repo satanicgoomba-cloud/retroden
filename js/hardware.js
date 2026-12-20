@@ -77,6 +77,20 @@ async function slim(root) {
     }
   } catch (e) { simplifier = null; console.warn('Could not thin out a heavy model:', e.message); } // offline etc.: use it as it is
 }
+// Model textures of 2048 or 4096 pixels cost a headset 22 or 89 MB each in memory; nothing in a room is big enough to need them.
+const TEX_MAX = 1024;
+async function shrinkTextures(root) {
+  const seen = new Set(), jobs = [];
+  root.traverse((o) => { for (const m of [].concat(o.material || [])) for (const k of Object.keys(m)) { const t = m[k]; if (t?.isTexture && t.source && !seen.has(t.source)) { seen.add(t.source); jobs.push(t.source); } } }); // (textures can share one picture)
+  await Promise.all(jobs.map(async (src) => {
+    const im = src.data, w = im?.width || 0, h = im?.height || 0, k = TEX_MAX / Math.max(w, h);
+    if (!(k < 1) || typeof createImageBitmap !== 'function') return;
+    try { // the same options the model loader used: colours and see-through edges stay as they were
+      const small = await createImageBitmap(im, { resizeWidth: Math.max(1, Math.round(w * k)), resizeHeight: Math.max(1, Math.round(h * k)), resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none', imageOrientation: 'none' });
+      im.close?.(); src.data = small; src.needsUpdate = true;
+    } catch { /* keep it as it is */ }
+  }));
+}
 const glbCache = new Map(); // url -> THREE.Group (template)
 export const PKG = { active: [], names: {}, systems: {}, hardware: {}, controllers: {}, tvs: {}, media: {}, room: null, rooms: [], errors: [] };
 
@@ -160,6 +174,7 @@ async function loadGLB(url, label) {
   gltf.scene.traverse((o) => { if (o.isMesh && !o.geometry.attributes.normal) o.geometry.computeVertexNormals(); });
   if (!gltf.animations?.length) fuse(gltf.scene, new RegExp(`^(${KEEP}${label ? '|' + safeName(label) : ''})`, 'i'));
   await slim(gltf.scene);
+  await shrinkTextures(gltf.scene);
   glbCache.set(url, gltf.scene);
   return gltf.scene;
 }
@@ -425,8 +440,22 @@ export function makePlug(color = 0xe8c020) {
   return fuse(g);
 }
 // A sagging cord between two world points. Rebuilt only when an end moves.
+// All cords of one colour are drawn as one mesh (a room has a couple of dozen): flushCords() joins the changed ones once a frame.
+const cordMats = new Map(), cordBatches = new Map();
+function cordMat(color) {
+  if (color == null) return cableMat;
+  const c = typeof color === 'string' ? parseInt(color.replace('#', '0x')) : color;
+  if (!cordMats.has(c)) cordMats.set(c, mat(c, { roughness: 0.6 }));
+  return cordMats.get(c);
+}
 export class Cord {
-  constructor(scene, radius = 0.004, color) { this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), color != null ? mat(typeof color === 'string' ? parseInt(color.replace('#', '0x')) : color, { roughness: 0.6 }) : cableMat); this.r = radius; this.key = ''; scene.add(this.mesh); }
+  constructor(scene, radius = 0.004, color) {
+    const m = cordMat(color);
+    let b = cordBatches.get(m);
+    if (!b) { b = { cords: new Set(), mesh: new THREE.Mesh(new THREE.BufferGeometry(), m), dirty: true }; b.mesh.name = 'cords'; cordBatches.set(m, b); }
+    if (!b.mesh.parent) scene.add(b.mesh);
+    b.cords.add(this); this.b = b; this.geo = null; this.shown = true; this.r = radius; this.key = '';
+  }
   update(a, b, floorY = null) {
     const k = a.x.toFixed(3) + a.y.toFixed(3) + a.z.toFixed(3) + b.x.toFixed(3) + b.y.toFixed(3) + b.z.toFixed(3);
     if (k === this.key) return; this.key = k;
@@ -437,11 +466,34 @@ export class Cord {
     const m1 = a.clone().lerp(b, 0.33); m1.y = Math.min(m1.y, lowY + sag * 0.3);
     const m2 = a.clone().lerp(b, 0.66); m2.y = Math.min(m2.y, lowY + sag * 0.2);
     const curve = new THREE.CatmullRomCurve3([a.clone(), m1, m2, b.clone()]);
-    this.mesh.geometry.dispose();
-    this.mesh.geometry = new THREE.TubeGeometry(curve, Math.max(12, Math.round(dist * 30)), this.r, 6);
+    this.geo?.dispose();
+    this.geo = new THREE.TubeGeometry(curve, Math.max(12, Math.round(dist * 30)), this.r, 6);
+    this.b.dirty = true;
   }
-  set visible(v) { this.mesh.visible = v; }
-  dispose() { this.mesh.geometry.dispose(); this.mesh.removeFromParent(); }
+  set visible(v) { if (this.shown !== !!v) { this.shown = !!v; this.b.dirty = true; } }
+  get visible() { return this.shown; }
+  dispose() { this.geo?.dispose(); this.geo = null; this.b.cords.delete(this); this.b.dirty = true; }
+}
+/** Join the cords that changed since the last frame: one draw per colour. */
+export function flushCords() {
+  for (const b of cordBatches.values()) {
+    if (!b.dirty) continue; b.dirty = false;
+    const list = [...b.cords].filter((c) => c.shown && c.geo);
+    let nv = 0, ni = 0; for (const c of list) { nv += c.geo.attributes.position.count; ni += c.geo.index.count; }
+    const old = b.mesh.geometry, same = old.attributes.position?.count === nv && old.index?.count === ni && (nv > 65535) === (old.index?.array instanceof Uint32Array);
+    const pos = same ? old.attributes.position.array : new Float32Array(nv * 3), nor = same ? old.attributes.normal.array : new Float32Array(nv * 3), idx = same ? old.index.array : nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni); // a cord being carried keeps its size: refill the same buffers
+    let v = 0, i = 0;
+    for (const c of list) {
+      const g = c.geo; pos.set(g.attributes.position.array, v * 3); nor.set(g.attributes.normal.array, v * 3);
+      const src = g.index.array; for (let j = 0; j < src.length; j++) idx[i++] = src[j] + v;
+      v += g.attributes.position.count;
+    }
+    if (same) { old.attributes.position.needsUpdate = old.attributes.normal.needsUpdate = old.index.needsUpdate = true; old.computeBoundingSphere(); b.mesh.visible = list.length > 0; continue; }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere();
+    old.dispose(); b.mesh.geometry = g; b.mesh.visible = list.length > 0;
+  }
 }
 
 // ---------------------------------------------------------------- package template (download from Settings)

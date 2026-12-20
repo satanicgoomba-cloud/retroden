@@ -10,6 +10,7 @@
 // Locomotion moves an offset reference space, so `camera.position` stays the head's world position.
 import * as THREE from 'three';
 import { GUN_SIGHT } from './lightgun.js';
+import { QUEST, QUEST_N64, controlsFor } from './controls.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const BTN = { trigger: 0, grip: 1, stick: 3, a: 4, b: 5 }; // xr-standard mapping (Touch: A/X = 4, B/Y = 5)
@@ -320,14 +321,14 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function padSet(emu, idx, val) { if ((padSent.get(idx) || 0) === val) return; padSent.set(idx, val); emu.input(idx, val); }
   function padRelease() { if (padEmu) for (const [idx, v] of padSent) if (v) padEmu.input(idx, 0); padSent.clear(); padEmu = null; }
   function padUpdate(emu, system, gunHand = null) {
-    if (emu !== padEmu) { padRelease(); padEmu = emu; try { emu.resumeAudio(); } catch { /* */ } }
+    if (emu !== padEmu) { padRelease(); padEmu = emu; try { emu.resumeAudio(); } catch { /* */ } if (!emu._card && settings.controlsCard !== false) { emu._card = true; showControls(emu, system); } }
     const L = handBy('left'), R = handBy('right');
     const pr = (h, b) => !!h?.btn[b] && !(b === 'trigger' && onPanel(h)); // (a menu click isn't for the game)
     const ax = (h, i) => (onPanel(h) ? 0 : h?.axes[i] || 0);
-    padSet(emu, PAD.A, pr(R, 'a') ? 1 : 0); padSet(emu, PAD.B, pr(R, 'b') ? 1 : 0);
-    padSet(emu, PAD.X, pr(L, 'a') ? 1 : 0); padSet(emu, PAD.Y, pr(L, 'b') ? 1 : 0);
-    padSet(emu, PAD.L, gunHand !== L && pr(L, 'trigger') ? 1 : 0); padSet(emu, PAD.R, gunHand !== R && pr(R, 'trigger') ? 1 : 0);
-    padSet(emu, PAD.SELECT, pr(L, 'stick') ? 1 : 0); padSet(emu, PAD.START, pr(R, 'stick') ? 1 : 0);
+    const q = system === 'n64' ? QUEST_N64 : QUEST, set = (k, on) => { if (q[k] >= 0) padSet(emu, q[k], on ? 1 : 0); }; // js/controls.js: the same table the controls card shows
+    set('a', pr(R, 'a')); set('b', pr(R, 'b')); set('x', pr(L, 'a')); set('y', pr(L, 'b'));
+    set('lt', gunHand !== L && pr(L, 'trigger')); set('rt', gunHand !== R && pr(R, 'trigger'));
+    set('ls', pr(L, 'stick')); set('rs', pr(R, 'stick'));
     const lx = ax(L, 0), ly = ax(L, 1), rx = ax(R, 0), ry = ax(R, 1);
     const an = (v) => (Math.abs(v) < 0.15 ? 0 : Math.round(Math.min(1, Math.abs(v)) * 16) / 16 * 0x7fff | 0);
     if (system === 'n64') {
@@ -794,13 +795,13 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     target = (activeHand && activeHand.target) || R?.target || L?.target || null;
 
     // ---------- hint label (right hand first)
-    if (pw) hint = [{ lines: [`Playing ${pw.cart?.game.name || pw.m.name}`, 'A B X Y · triggers L/R · stick clicks Select/Start',
+    if (pw) hint = [{ lines: [`Playing ${pw.cart?.game.name || pw.m.name}`, 'Buttons: Save tab → Controls',
       (playGripSeen ? 'Let go of the grips to put it down' : 'Squeeze and release a grip to put it down') + (pw.m.kind === 'handheld' ? ' · hold both stick clicks: power off' : ' · hold left stick: save menu')], h: R || L }];
     else if (sit && [R, L].some((h) => h && (h.holding || h.near?.item || h.target?.item))) {
       const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
       if (lines) hint = [{ lines, h }];
     } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
-    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), `Hold both grips: ${seatNow ? 'stop playing' : 'stand up'} · hold left stick: save menu`] : ['Watching', `Right stick ←/→ channel · B ${seatNow ? 'stop watching' : 'stand up'}`, 'A pause · X next episode'], h: R || L }];
+    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'Buttons: Save tab → Controls'), `Hold both grips: ${seatNow ? 'stop playing' : 'stand up'} · hold left stick: save menu`] : ['Watching', `Right stick ←/→ channel · B ${seatNow ? 'stop watching' : 'stand up'}`, 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
       for (const h of [R, L]) {
@@ -859,6 +860,12 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (menu) return menu;
     if (!menuLoading) menuLoading = import('./vrmenu.js').then((m) => { menu = m.createVRMenu({ THREE, renderer, scene, camera, data: menuData }); return menu; }).catch((e) => { console.warn('[xr] VR menu unavailable', e); menuLoading = null; return null; });
     return menuLoading;
+  }
+  /** The card of which Touch button does what for this game (js/controls.js). */
+  function showControls(emu, system) {
+    const rows = controlsFor(system, emu); if (!rows) return false;
+    ensureMenu().then((m) => m?.showCard(`Controls · ${api.systemLabel(system)}`, rows));
+    return true;
   }
   function toggleMenu(tab) { if (menu) { menu.toggle(tab); const h = handBy('left'); pulse(h?.src, 0.3, 20); } }
   function setComfort(key, value, announce) {
@@ -979,7 +986,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         if (h.gunPoint) out.d = h.gunPoint.toArray().map((n) => +n.toFixed(3)); }
       return out;
     },
-    get menu() { return menu; }, ensureMenu, update, attach, drop: (item) => drop(item), boot, enter, webFocus,
+    get menu() { return menu; }, ensureMenu, showControls, update, attach, drop: (item) => drop(item), boot, enter, webFocus,
     libraryReady: () => { libKnown = true; libStatus(); },
     exit: () => session?.end(),
     setComfort: (k, v) => setComfort(k, v),

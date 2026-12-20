@@ -768,6 +768,29 @@ function styleMat(o, repeat, roughness) {
   return mat(o.color || 0xffffff, { ...(map ? { map } : {}), roughness: o.roughness ?? roughness });
 }
 
+// The view out of the window: night, dawn, day or dusk. Same skyline each time, lit windows only after dark.
+const SKY = {
+  night: { top: '#060a1e', bottom: '#2a1f4a', stars: 1, sun: null, town: '#0b0b18', lit: 0.6, glow: 0.6 },
+  dawn: { top: '#2e3f78', bottom: '#f2a27a', stars: 0.25, sun: ['#ffe2b0', 0.15, 0.78, 30], town: '#1c1a2c', lit: 0.85, glow: 0.8 },
+  day: { top: '#3f86d8', bottom: '#bfe0f7', stars: 0, sun: ['#fffbe8', 0.72, 0.2, 28], town: '#4a5468', lit: 2, glow: 1 },
+  dusk: { top: '#28206a', bottom: '#ff7b45', stars: 0.15, sun: ['#ffcf7a', 0.3, 0.72, 34], town: '#151325', lit: 0.75, glow: 0.8 },
+};
+function drawSky(c, w, h, phase) {
+  const P = SKY[phase] || SKY.night, r = rng(4);
+  const gr = c.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, P.top); gr.addColorStop(1, P.bottom); c.fillStyle = gr; c.fillRect(0, 0, w, h);
+  for (let i = 0; i < 160; i++) { const a = r() * P.stars, x = r() * w, y = r() * h * 0.7; if (a > 0.02) { c.fillStyle = `rgba(255,255,255,${a})`; c.fillRect(x, y, 1.5, 1.5); } }
+  if (phase === 'night') { c.fillStyle = '#fff6d8'; c.shadowColor = '#fff6d8'; c.shadowBlur = 30; c.beginPath(); c.arc(w * 0.75, h * 0.25, 26, 0, 7); c.fill(); c.shadowBlur = 0; }
+  else if (P.sun) { const [col, x, y, rad] = P.sun; c.fillStyle = col; c.shadowColor = col; c.shadowBlur = 50; c.beginPath(); c.arc(w * x, h * y, rad, 0, 7); c.fill(); c.shadowBlur = 0; }
+  c.fillStyle = P.town; for (let i = 0; i < 14; i++) { const bw = 20 + r() * 40, bh = 40 + r() * 140; const x = i * 38; c.fillRect(x, h - bh, bw, bh); c.fillStyle = '#ffd36a'; for (let k = 0; k < 8; k++) { const on = r() > P.lit, wx = x + 4 + r() * (bw - 8), wy = h - bh + 6 + r() * (bh - 12); if (on) c.fillRect(wx, wy, 3, 4); } c.fillStyle = P.town; }
+}
+export function skyPhase(d = new Date()) { const t = d.getHours() + d.getMinutes() / 60; return t < 5.5 || t >= 20.5 ? 'night' : t < 8 ? 'dawn' : t < 17.5 ? 'day' : 'dusk'; }
+/** Repaint the window for this time of day. */
+export function setSky(room, phase) {
+  const win = room?.win, t = win?.material.map; if (!t) return;
+  drawSky(t.image.getContext('2d'), t.image.width, t.image.height, phase);
+  t.needsUpdate = true; win.material.emissiveIntensity = (SKY[phase] || SKY.night).glow;
+}
+
 export function makeRoom(custom = {}, style = null) {
   const S = style || {};
   const g = new THREE.Group();
@@ -793,13 +816,8 @@ export function makeRoom(custom = {}, style = null) {
     if (wainM) { const p = new THREE.Mesh(new THREE.PlaneGeometry(len, wainH), wainM); p.position.set(x + Math.sin(ry) * 0.006, wainH / 2, z + Math.cos(ry) * 0.006); p.rotation.y = ry; p.name = 'wall'; g.add(p); }
     const bb = box(len, 0.1, 0.02, baseM, 0, 0.05, 0, g); bb.position.set(x + Math.sin(ry) * 0.01, 0.05, z + Math.cos(ry) * 0.01); bb.rotation.y = ry;
   }
-  // window with night sky
-  const sky = canvasTex(512, 384, (c, w, h) => {
-    const gr = c.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#060a1e'); gr.addColorStop(1, '#2a1f4a'); c.fillStyle = gr; c.fillRect(0, 0, w, h);
-    const r = rng(4); for (let i = 0; i < 160; i++) { c.fillStyle = `rgba(255,255,255,${r()})`; c.fillRect(r() * w, r() * h * 0.7, 1.5, 1.5); }
-    c.fillStyle = '#fff6d8'; c.shadowColor = '#fff6d8'; c.shadowBlur = 30; c.beginPath(); c.arc(w * 0.75, h * 0.25, 26, 0, 7); c.fill(); c.shadowBlur = 0;
-    c.fillStyle = '#0b0b18'; for (let i = 0; i < 14; i++) { const bw = 20 + r() * 40, bh = 40 + r() * 140; const x = i * 38; c.fillRect(x, h - bh, bw, bh); c.fillStyle = '#ffd36a'; for (let k = 0; k < 8; k++) if (r() > 0.6) c.fillRect(x + 4 + r() * (bw - 8), h - bh + 6 + r() * (bh - 12), 3, 4); c.fillStyle = '#0b0b18'; }
-  }, 'sky');
+  // window: the sky at this time of day (setSky changes it)
+  const sky = canvasTex(512, 384, (c, w, h) => drawSky(c, w, h, 'night'), 'sky');
   const win = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.1), mat(0xffffff, { map: sky, emissive: 0xffffff, emissiveMap: sky, emissiveIntensity: 0.6 }));
   const wg = new THREE.Group(); g.add(wg); if (S.window === 'north') wg.rotation.y = Math.PI;
   win.position.set(-1.6, 1.6, D / 2 - 0.01); win.rotation.y = Math.PI; wg.add(win);
@@ -819,7 +837,7 @@ export function makeRoom(custom = {}, style = null) {
     const rug = new THREE.Mesh(rugGeo, shellMat(mat(R?.color || 0xffffff, { map: styleTex(R, [1, 1]) || rugTex, roughness: R?.roughness ?? 1 })));
     rug.rotation.x = -Math.PI / 2; rug.position.set(rx, 0.004, rz); rug.name = 'floor'; g.add(rug);
   }
-  return { group: g, W, D, H, mats: { floor: floor.material, ceiling: ceil.material, wall: wallM, wainscot: wainM, wainH } };
+  return { group: g, W, D, H, win, mats: { floor: floor.material, ceiling: ceil.material, wall: wallM, wainscot: wainM, wainH } };
 }
 
 export function makeCouch() {

@@ -15,7 +15,7 @@ const { createWii } = require('./wii');
 const { createArcade } = require('./arcade');
 const { createParty } = require('./party');
 
-const VERSION = '1.11.0';
+const VERSION = '1.12.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -170,6 +170,17 @@ function safeJoin(root, rel) {
   return p;
 }
 
+// Games renamed after a room was saved: .renamed.json in the games folder maps "System/old name" to "System/new name".
+let renamed = { at: 0, map: {} };
+function romPath(rel) {
+  const p = safeJoin(config.gamesDir, rel);
+  if (fs.existsSync(p)) return p;
+  const f = path.join(config.gamesDir, '.renamed.json');
+  try { const t = fs.statSync(f).mtimeMs; if (t !== renamed.at) renamed = { at: t, map: JSON.parse(fs.readFileSync(f, 'utf8')) }; } catch { return p; }
+  const key = String(rel || '').replace(/\\/g, '/'), to = Object.hasOwn(renamed.map, key) ? renamed.map[key] : null;
+  return typeof to === 'string' ? safeJoin(config.gamesDir, to) : p;
+}
+
 function send(res, code, body, headers = {}) {
   const isObj = typeof body === 'object' && !Buffer.isBuffer(body);
   res.writeHead(code, { 'Content-Type': isObj ? 'application/json' : 'text/plain', ...headers });
@@ -216,7 +227,8 @@ async function library() {
     }
     systems.push({ folder: d.name, games });
   }
-  return { systems };
+  let renamed = {}; try { renamed = JSON.parse(await fsp.readFile(path.join(config.gamesDir, '.renamed.json'), 'utf8')); } catch {} // old name → new name, for rooms saved before
+  return { systems, renamed };
 }
 
 // ---- video durations (for the Live TV schedule), probed once and cached
@@ -326,7 +338,7 @@ async function serveFile(req, res, u) {
   const root = rootFor(u.searchParams.get('root'));
   if (!root) return send(res, 400, { error: 'bad root' });
   let file;
-  try { file = safeJoin(root, u.searchParams.get('path')); } catch { return send(res, 400, { error: 'bad path' }); }
+  try { file = root === config.gamesDir ? romPath(u.searchParams.get('path')) : safeJoin(root, u.searchParams.get('path')); } catch { return send(res, 400, { error: 'bad path' }); }
   let st;
   try { st = await fsp.stat(file); } catch { return send(res, 404, { error: 'not found' }); }
   if (!st.isFile()) return send(res, 404, { error: 'not found' });
@@ -395,7 +407,7 @@ function findCore(system) {
 }
 
 function launchNative({ system, file }) {
-  const rom = safeJoin(config.gamesDir, file);
+  const rom = romPath(file);
   // Wii / GameCube: prefer standalone Dolphin (real Wii Remotes over Bluetooth), else RetroArch's Dolphin core.
   const dolphinBin = path.join(config.dolphinApp || '/Applications/Dolphin.app', 'Contents', 'MacOS', 'Dolphin');
   if ((system === 'wii' || system === 'gc') && fs.existsSync(dolphinBin)) {
@@ -417,9 +429,9 @@ function launchNative({ system, file }) {
 }
 
 // ---------- Wii light gun games (helper/wii.js) ----------
-const wii = createWii({ stateDir: STATE_DIR, dolphinApp: () => config.dolphinApp || '/Applications/Dolphin.app', findRom: (f) => safeJoin(config.gamesDir, f) });
+const wii = createWii({ stateDir: STATE_DIR, dolphinApp: () => config.dolphinApp || '/Applications/Dolphin.app', findRom: (f) => romPath(f) });
 // ---------- arcade games too new for the browser (helper/arcade.js) ----------
-const arcade = createArcade({ stateDir: STATE_DIR, corePath: () => { const f = path.join(config.coresDir, 'fbneo_libretro.dylib'); return fs.existsSync(f) ? f : null; }, findRom: (f) => safeJoin(config.gamesDir, f) });
+const arcade = createArcade({ stateDir: STATE_DIR, corePath: () => { const f = path.join(config.coresDir, 'fbneo_libretro.dylib'); return fs.existsSync(f) ? f : null; }, findRom: (f) => romPath(f) });
 const streamers = { wii, arcade };
 // ---------- a second player in the room (helper/party.js) ----------
 const party = createParty();
@@ -502,7 +514,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, checks: { dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), ffmpeg: ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].some((f) => fs.existsSync(f)), arcade: fs.existsSync(path.join(config.coresDir, 'fbneo_libretro.dylib')), chrome: web.status().chrome }, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade', 'party', 'states'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, checks: { dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), ffmpeg: ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].some((f) => fs.existsSync(f)), arcade: fs.existsSync(path.join(config.coresDir, 'fbneo_libretro.dylib')), chrome: web.status().chrome }, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade', 'party', 'states', 'screenshot'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);
@@ -539,6 +551,27 @@ async function handle(req, res, wifi) {
         const b = await readBody(req).catch(() => ({}));
         try { return send(res, 200, await web[u.pathname.slice(9)](b)); }
         catch (e) { return send(res, e.code === 404 || e.code === 400 ? e.code : 500, { error: String(e.message || e) }); }
+      }
+      case '/api/screenshot': { // a picture of a TV, into "Screenshots" beside the games folder
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+        if (+req.headers['content-length'] > 16e6) { req.resume(); return send(res, 413, { error: 'too big' }); }
+        const chunks = []; let n = 0;
+        for await (const c of req) { n += c.length; if (n <= 16e6) chunks.push(c); } // past the limit: read on, keep nothing
+        if (n > 16e6) return send(res, 413, { error: 'too big' });
+        let b; try { b = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(res, 400, { error: 'bad body' }); }
+        const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(b.png || ''));
+        if (!m) return send(res, 400, { error: 'not a png' });
+        const dir = path.join(path.dirname(config.gamesDir), 'Screenshots'), d = new Date(), z = (x) => String(x).padStart(2, '0');
+        const name = String(b.name || 'RetroDen').replace(/[\/\\:*?"<>|\x00-\x1f]/g, '').replace(/\s+/g, ' ').replace(/^[.\s]+/, '').trim().slice(0, 80) || 'RetroDen';
+        const stem = `${name} ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`;
+        await fsp.mkdir(dir, { recursive: true });
+        let file = null;
+        for (let i = 1; i < 100 && !file; i++) { // two in the same second: " (2)" and so on, never over another
+          const f = path.join(dir, stem + (i > 1 ? ` (${i})` : '') + '.png');
+          await fsp.writeFile(f, Buffer.from(m[1], 'base64'), { flag: 'wx' }).then(() => { file = f; }, (e) => { if (e.code !== 'EEXIST') throw e; });
+        }
+        if (!file) return send(res, 409, { error: 'too many at once' });
+        return send(res, 200, { ok: true, folder: path.basename(path.dirname(dir)) + '/Screenshots', file: path.basename(file) });
       }
       case '/api/party': return send(res, 200, party.list());
       case '/api/wii/stream': case '/api/arcade/stream': // a game's picture and sound (helper/wii.js, helper/arcade.js)
