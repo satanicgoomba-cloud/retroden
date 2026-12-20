@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import * as M from './models.js';
 import * as HW from './hardware.js';
+import { createBake } from './bake.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
 import { StreamedGame } from './streamed.js';
@@ -61,7 +62,6 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
-renderer.shadowMap.enabled = true; renderer.shadowMap.autoUpdate = false; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 $('#app').appendChild(renderer.domElement);
@@ -77,32 +77,19 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
 
 scene.add(new THREE.HemisphereLight(0xaab6ff, 0x3a2a1a, 0.8));
 const shelfLight = new THREE.PointLight(0xfff0d8, 6, 7, 1.3); shelfLight.position.set(2.4, 2.45, -0.4); scene.add(shelfLight);
+// (none of these shine by themselves: js/bake.js works out what they do to the room)
 const shelfLight2 = new THREE.PointLight(0xfff0d8, 3, 5, 1.3); shelfLight2.position.set(2.6, 2.4, 2.4); scene.add(shelfLight2);
-const ceilLight = new THREE.PointLight(0xffe2b8, 7, 9, 1.4); ceilLight.position.set(0.5, 2.6, 0); scene.add(ceilLight);
+const ceilLight = new THREE.PointLight(0xffe2b8, 7, 9, 1.4); ceilLight.position.set(0.5, 2.6, 0); scene.add(ceilLight); ceilLight.userData.main = true; ceilLight.userData.rad = 0.28;
 const fixture = M.cyl(0.25, 0.3, 0.06, M.mat(0xfff4e0, { emissive: 0xffe8c0, emissiveIntensity: 1.2 }), 0.5, 2.77, 0, scene, 32);
 
-// Headset graphics: a standalone headset draws everything twice, 72+ times a second, on a phone chip. In VR (and
-// always on a Quest) the lamp's live shadow, the TVs' own glow lights and the layered glass are left out.
-let lite = /OculusBrowser|Quest/i.test(navigator.userAgent);
-const liteGlass = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.025, depthWrite: false });
-function applyLite(on = lite) {
-  lite = on;
-  shelfLight2.visible = !on;
-  scene.traverse((o) => {
-    if (o.isPointLight && (o.castShadow || o.userData.shadow)) { o.userData.shadow = true; o.castShadow = !on; }
-    if (o.isPointLight && o.userData.tvGlow) o.visible = !on;
-    if (o.isMesh && o.name === 'glass') { o.userData.full = o.userData.full || o.material; o.material = on ? liteGlass : o.userData.full; }
-  });
-  shadowUntil = performance.now() + 1200;
-}
+fixture.userData.noBake = true;
 
 // ============================================================ world registries
 const items = [];          // interactive things
 const surfaces = [];       // static meshes you can place onto
 let rayTargets = [];
 const shelf = createShelf(scene); // the shelved library, drawn in batches (js/shelf.js)
-let shadowUntil = 0; // shadows are only redrawn for a moment after something in the room changed
-const rebuildTargets = () => { rayTargets = [...surfaces, ...seats.map((s) => s.obj).filter((o) => !surfaces.includes(o)), ...items.filter((i) => i.group.parent && !i.held && !shelf.isParked(i)).map((i) => i.group)]; shadowUntil = performance.now() + 1200; };
+const rebuildTargets = () => { rayTargets = [...surfaces, ...seats.map((s) => s.obj).filter((o) => !surfaces.includes(o)), ...items.filter((i) => i.group.parent && !i.held && !shelf.isParked(i)).map((i) => i.group)]; };
 let dirty = false; const markDirty = () => { dirty = true; };
 
 function addStatic(obj, placeable = true) { scene.add(obj); if (placeable) surfaces.push(obj); return obj; }
@@ -220,9 +207,9 @@ async function buildRoomStyle(style) {
     root.position.x -= c.x; root.position.z -= c.z; root.position.y -= bb.min.y; // bottom centre at the origin
     const [x = 0, y = 0, z = 0] = d.position || [];
     at(g, x, y, z, deg(+d.rotation || 0));
-    if (d.light) {
+    if (d.light) { g.userData.noBake = true; // (it would stand in its own light)
       const L = d.light, l = new THREE.PointLight(L.color || 0xffffff, L.intensity ?? 1, L.distance ?? 3, L.decay ?? 1.6);
-      l.castShadow = false; l.position.set(0, L.y ?? (bb.max.y - bb.min.y) * 0.6, 0); g.add(l);
+      l.position.set(0, L.y ?? (bb.max.y - bb.min.y) * 0.6, 0); g.add(l);
     }
     if (d.surface) addStatic(g); else scene.add(g);
     if (isSeat(name(d0.model))) addSeat(g, name(d0.model).replace(/^\d+s-/, '').replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()), deg(+d.rotation || 0)); // models face +z
@@ -269,9 +256,6 @@ function createTV(model, key) {
   const tv = { kind: 'tv', jacks: null, inputs: null, key: key || `tv:${model}:${Date.now()}`, model, group: m.group, m, source: SOURCE_AV, filter: 'default', video: null, videoTex: null, staticUntil: 0, capture: null, osd: M.makeOSD(), osdUntil: 0 };
   m.screen.material.uniforms.osdMap.value = tv.osd.texture;
   applyTVFilter(tv);
-  tv.light = new THREE.PointLight(0x9fb8ff, 0, 3.2, 1.8);
-  tv.light.position.set(m.screen.position.x, m.screen.position.y, m.screen.position.z + 0.45);
-  m.group.add(tv.light); tv.light.userData.tvGlow = true; tv.light.visible = !lite;
   tv.jacks = HW.addJacks(tv, model); tv.inputs = tv.jacks.map(() => null);
   tv.scale = 1; { const b = new THREE.Box3().setFromObject(m.group); tv.baseSize = b.getSize(new THREE.Vector3()); tv.baseMax = b.max.clone(); }
   tvs.push(tv);
@@ -613,7 +597,6 @@ function updateTV(tv, now, camPos) {
   const wantRes = tv.source === SOURCE_WEB ? Math.max(tv._baseRes.y, 480) : tv._baseRes.y;
   if (u.res.value.y !== wantRes) u.res.value.set(wantRes * tv._baseRes.x / tv._baseRes.y, wantRes);
   u.osd.value = now < tv.osdUntil && tv.source !== SOURCE_OFF ? 1 : 0;
-  tv.light.intensity = mode === 0 ? 0 : mode === 1 ? 0.35 : 0.7;
 
   // sound: spatial (falloff + left/right), proximity (falloff), or whole room
   const pos = tv.group.getWorldPosition(_v1);
@@ -820,7 +803,7 @@ function updateModems(now, camPos) {
     const busy = md.state === 'online' && md.tv?.web && md.tv.source === SOURCE_WEB;
     const on = { HS: true, MR: true, AA: md.state === 'idle', OH: md.state !== 'idle', CD: md.state === 'online', TR: md.state !== 'idle',
       RD: md.state === 'dialing' ? blink(9) : busy && Math.random() < 0.5, SD: md.state === 'dialing' ? blink(7) : busy && Math.random() < 0.25 };
-    for (const l of md.m.leds) l.mat.emissiveIntensity = on[l.name] ? 2.2 : 0;
+    for (const l of md.m.leds) { l.mat.emissiveIntensity = on[l.name] ? 2.2 : 0; l.mesh.visible = !!on[l.name]; }
     if (md.audio && audioCtx) {
       const pos = md.group.getWorldPosition(_v1), d = pos.distanceTo(camPos);
       _rel.copy(pos).sub(camPos).applyQuaternion(_camInv.copy(camera.quaternion).invert());
@@ -1389,7 +1372,7 @@ function same(it, r) { const now = liveItem(it); if (!now) return !!r.home; retu
 // ---- the room's lights: normal, low, or only what the TVs give off
 const LIGHTS = [['Normal', 1], ['Low', 0.3], ['Dark', 0.06]];
 let lightLevel = 0;
-function applyLights() { const f = LIGHTS[lightLevel][1]; scene.traverse((o) => { if (o.isLight && !o.userData.tvGlow) { o.userData.full ??= o.intensity; o.intensity = o.userData.full * f; } }); shadowUntil = performance.now() + 1200; }
+function applyLights() { const f = LIGHTS[lightLevel][1]; light.gain = f; scene.traverse((o) => { const m = o.material; if ((o === fixture || o.userData.lamp) && m) { m.userData.glow ??= m.emissiveIntensity; m.emissiveIntensity = m.userData.glow * (0.05 + 0.95 * f); } }); }
 function setLights(n, quiet) { n = LIGHTS[n] ? n : 0; if (n === lightLevel) return; lightLevel = n; applyLights(); if (!quiet) { together.send({ t: 'lights', n }); toast('Lights: ' + LIGHTS[n][0].toLowerCase(), false, 1500); } }
 const cycleLights = () => setLights((lightLevel + 1) % LIGHTS.length);
 function poseHeld(item) {
@@ -1937,7 +1920,6 @@ async function buildWorld() {
   const atHome = (c) => c.home && !c.faceOut && !c.inConsole && !c.held && c.group.parent === scene && c.group.position.distanceTo(c.home.pos) < 0.001;
   shelf.build(games.filter(atHome), (c) => c.home.bay);
   for (const c of games) if (c.offShelf && !c.inConsole && !c.group.visible) shelf.stash(c);
-  applyLite();
   rebuildTargets();
 }
 
@@ -2650,13 +2632,13 @@ const xr = setupXR({
     onSessionStart: () => {
       seated = null;
       userInteracted = true; ensureAudio();
-      applyLite(true); driveEmus(true);
+      driveEmus(true);
       if (controls.isLocked) controls.unlock();
       $('#start').hidden = true; $('#menu').hidden = true; together.enter({ inside: true, vr: true });
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
       setTimeout(doContinue, 700);
     },
-    onSessionEnd: () => { seated = null; together.enter({ vr: false }); driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
+    onSessionEnd: () => { seated = null; together.enter({ vr: false }); driveEmus(false); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2701,6 +2683,22 @@ const xr = setupXR({
 });
 xr.boot(); // ?vr=1 / "Back to VR": ask for the session now, while the launch's user activation is fresh (the room loads behind it)
 
+// ============================================================ light (js/bake.js)
+const BIG = new Set(['tv', 'console', 'turntable']); // things worth a shadow; small ones are picked up all the time
+const light = createBake({
+  renderer, scene, room: () => room.mats, windowAt: () => (L.window === 'north' ? { s: 2, u0: 4.8, u1: 6.4, v0: 1.05, v1: 2.15, r: 0.16, g: 0.2, b: 0.42 } : { s: 3, u0: 1.6, u1: 3.2, v0: 1.05, v1: 2.15, r: 0.16, g: 0.2, b: 0.42 }),
+  skip: (o) => o === room.group || o.name === 'shelf-batch' || o.name === 'vrmenu-panel' || (o.userData.item && (o.userData.item.held || !BIG.has(o.userData.item.kind))),
+  boxes: () => [...shelf.parked].map((c) => [c.bounds, [0.2, 0.2, 0.21]]),
+});
+light.hide = () => [...scene.children.filter((o) => o.name === 'vrmenu-panel' || o.userData.noMirror), ...(held ? [held.group] : [])];
+let bigThings = '', bigAt = 0;
+function relight(now) { // shadows follow when something sizeable is moved
+  if (now - bigAt < 700 || !light.ready) return; bigAt = now;
+  if (xr.on && items.some((c) => c.kind === 'console' && c.emu)) return; // not while a game needs the headset's processor
+  let k = ''; for (const i of items) if (BIG.has(i.kind)) { const p = i.group.position; k += i.held ? '-' : `${Math.round(p.x * 25)},${Math.round(p.y * 25)},${Math.round(p.z * 25)},${Math.round(i.group.rotation.y * 12)},${i.scale || 1};`; }
+  if (k !== bigThings) { if (bigThings) light.soon(); bigThings = k; }
+}
+
 // ============================================================ loop
 const clock = new THREE.Clock();
 let labelTick = 0;
@@ -2722,7 +2720,7 @@ function frame() {
   updateHardware(now);
   updateTogether(dt, now);
   shelf.update(camera.position);
-  renderer.shadowMap.needsUpdate = !!held || now < shadowUntil;
+  light.updateTVs(tvs, camera.position, now); light.step(); relight(now);
   updateBlow(dt);
   updateTurntable(dt);
   renderHint();
@@ -2816,6 +2814,7 @@ function bindDrive() {
   try { await buildRoom(); }
   catch (e) { if (!settings.roomStyle) throw e; settings.roomStyle = ''; saveSettings(); toast('That room style is broken, back to Classic: ' + e.message, true, 8000); return setTimeout(() => location.reload(), 2500); }
   await buildWorld();
+  scene.traverse((o) => { if (o.isLight) o.visible = false; }); light.bake();
   renderContinue();
   renderQuick();
   loadAllIA();
@@ -2837,5 +2836,5 @@ function bindDrive() {
   if (helper.mac && (helper.status.features || []).includes('party')) { together.start(); renderPlayers(); }
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, light, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

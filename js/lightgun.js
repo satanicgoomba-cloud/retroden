@@ -1,6 +1,7 @@
 // Light gun games: which ones they are and which gun they expect, the gun itself, and the built-in light gun room.
 import * as THREE from 'three';
 import * as M from './models.js';
+import { fuse } from './fuse.js';
 
 // `gun` is the gun emu.html plugs in (and the port it goes to); `pad`: also a controller game, so it only gets the gun
 // when you ask for it (the light gun filter or the light gun room): on this system the gun takes the controller's place.
@@ -36,7 +37,7 @@ export function makeLightGun(color = 0xff6a1a) {
   M.box(0.006, 0.003, 0.045, grey, 0, -0.012, -0.033, body); M.box(0.006, 0.022, 0.003, grey, 0, -0.001, -0.055, body);
   M.box(0.004, 0.008, 0.006, dark, 0, 0.061, -0.165, body); // sights
   for (const s of [-1, 1]) { M.box(0.004, 0.008, 0.006, dark, s * 0.006, 0.061, 0.018, body); M.box(0.001, 0.012, 0.07, dark, s * 0.0155, 0.042, -0.07, body); }
-  group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  fuse(body);
   return { group, body, trigger, name: 'Light gun' };
 }
 /** In the hand it points forward; put down, it lies on its side. */
@@ -88,6 +89,6 @@ export function buildRange(scene, stand) {
   const can = tex(256, 128, (c, w, h) => { c.fillStyle = '#c9ccd2'; c.fillRect(0, 0, w, h); c.fillStyle = '#c8321f'; c.fillRect(0, 22, w, 84); c.fillStyle = '#fff1c9'; c.font = '900 46px "Arial Black", sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('BEANS', 64, 66); c.fillText('BEANS', 192, 66); }, 'can');
   const cans = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.036, 0.036, 0.1, 18), new THREE.MeshStandardMaterial({ map: can, roughness: 0.4, metalness: 0.25 }), 20); let n = 0;
   for (const x of [-0.5, 0.5]) for (let row = 0; row < 4; row++) for (let i = 0; i < 4 - row; i++) cans.setMatrixAt(n++, mx.makeRotationY(i + row).setPosition(x + (i - (3 - row) / 2) * 0.08, 0.9 + row * 0.1, 0));
-  cans.castShadow = true; shelfG.add(cans);
-  const glow = new THREE.PointLight(0xffc070, 2.2, 4.5, 1.6); glow.position.set(0, 2.3, -2.9); glow.castShadow = false; scene.add(glow);
+  shelfG.add(cans);
+  const glow = new THREE.PointLight(0xffc070, 2.2, 4.5, 1.6); glow.position.set(0, 2.3, -2.9); scene.add(glow);
 }

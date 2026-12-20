@@ -1,6 +1,7 @@
 // The TV remote: an original late-80s brick. Point it at a TV; it lies on the coffee table.
 import * as THREE from 'three';
 import * as M from './models.js';
+import { fuse } from './fuse.js';
 
 /** Lies flat, its front end toward -Z. */
 export function makeRemote() {
@@ -19,6 +20,6 @@ export function makeRemote() {
   }, 'remote-print');
   const print = new THREE.Mesh(new THREE.PlaneGeometry(0.042, 0.0158), new THREE.MeshStandardMaterial({ map: t, transparent: true, roughness: 0.7 }));
   print.rotation.x = -Math.PI / 2; print.position.set(0, 0.0216, 0.06); group.add(print);
-  group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  fuse(group);
   return { group, led, name: 'TV remote' };
 }

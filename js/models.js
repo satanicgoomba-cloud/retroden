@@ -2,6 +2,8 @@
 // turntable, records. Everything is built from primitives + canvas textures.
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { lightUniforms, shellMat } from './bake.js';
+import { fuse } from './fuse.js';
 
 // ---------------------------------------------------------------- textures
 const texCache = new Map();
@@ -70,19 +72,19 @@ const metal = (c, r = 0.3) => mat(c, { roughness: r, metalness: 0.8 });
 
 export function box(w, h, d, material, x = 0, y = 0, z = 0, parent) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
-  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true;
+  m.position.set(x, y, z);
   if (parent) parent.add(m);
   return m;
 }
 export function rbox(w, h, d, r, material, x = 0, y = 0, z = 0, parent) {
   const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 3, Math.min(r, w / 2, h / 2, d / 2)), material);
-  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true;
+  m.position.set(x, y, z);
   if (parent) parent.add(m);
   return m;
 }
 export function cyl(rt, rb, h, material, x = 0, y = 0, z = 0, parent, seg = 24) {
   const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), material);
-  m.position.set(x, y, z); m.castShadow = true;
+  m.position.set(x, y, z);
   if (parent) parent.add(m);
   return m;
 }
@@ -97,16 +99,23 @@ function knob(parent, x, y, z, r = 0.018, color = 0x222222) {
 // ---------------------------------------------------------------- CRT / panel screen
 const blackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); blackTex.needsUpdate = true;
 
-const SCREEN_VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`;
+const SCREEN_VS = `varying vec2 vUv; varying vec3 vP; varying vec3 vN; void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position,1.0); vP = w.xyz; vN = normalize(mat3(modelMatrix) * normal); gl_Position = projectionMatrix * viewMatrix * w; }`;
+// Scanlines and the red/green/blue stripes belong to the tube, so they stay put when you move your head, show up when you
+// lean in and melt away (without shimmering) from further off.
 const SCREEN_FS = `
 precision highp float;
 uniform sampler2D map; uniform sampler2D osdMap; uniform float osd;
 uniform float mode; uniform float time; uniform float curve; uniform float scan; uniform float mask;
 uniform float bleed; uniform float blur; uniform float noise; uniform vec2 res; uniform float bright; uniform float warm;
-uniform float fit; uniform vec2 texAspect; uniform vec2 scrAspect;
-varying vec2 vUv;
+uniform float fit; uniform vec2 texAspect; uniform vec2 scrAspect; uniform float glassy;
+uniform samplerCube rdCube; uniform float rdGain;
+varying vec2 vUv; varying vec3 vP; varying vec3 vN;
 float rand(vec2 c){ return fract(sin(dot(c, vec2(12.9898,78.233))) * 43758.5453); }
 vec2 warp(vec2 uv){ uv = uv*2.0-1.0; vec2 o = abs(uv.yx)/vec2(5.0,4.0); uv = uv + uv*o*o*curve; return uv*0.5+0.5; }
+vec2 sharp(vec2 t, vec2 size, vec2 fw){ // crisp pixels without jagged edges, at any distance
+  vec2 p = t*size, c = floor(p) + 0.5, d = p - c, w = clamp(fw*1.2, 0.35, 1.0);
+  return (c + clamp(d/w, -0.5, 0.5))/size;
+}
 vec3 tap(vec2 t, float px){
   vec3 c;
   if (bleed > 0.01) c = vec3(texture2D(map, t + vec2(px*bleed,0.0)).r, texture2D(map, t).g, texture2D(map, t - vec2(px*bleed,0.0)).b);
@@ -116,26 +125,42 @@ vec3 tap(vec2 t, float px){
 }
 void main(){
   vec2 uv = warp(vUv);
-  if (uv.x<0.0||uv.x>1.0||uv.y<0.0||uv.y>1.0){ gl_FragColor = vec4(0.0,0.0,0.0,1.0); return; }
-  vec3 col = vec3(0.0);
-  if (mode < 0.5) { col = vec3(0.012,0.014,0.016); }
-  else if (mode < 1.5) {
-    float n = rand(floor(uv*res*0.5) + floor(time*60.0)); col = vec3(n*0.75 + 0.05);
-    col *= 0.85 + 0.15*sin(uv.y*40.0 + time*12.0);
-  } else if (mode < 2.5) {
-    vec2 t = uv;
-    float sa = scrAspect.x/scrAspect.y; float ta = texAspect.x/texAspect.y;
-    if (fit > 0.5) { if (ta > sa) { float s = sa/ta; t.y = (t.y-0.5)/s+0.5; } else { float s = ta/sa; t.x = (t.x-0.5)/s+0.5; } }
-    if (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) col = vec3(0.0);
-    else col = tap(t, 1.0/res.x);
-    if (noise > 0.0) col += (rand(uv*res + time) - 0.5) * noise;
-  } else { col = vec3(0.05,0.12,0.55); }
-  if (scan > 0.0) col *= (1.0 - scan) + scan*pow(abs(sin(uv.y*res.y*3.14159)), 1.5) * 1.25;
-  if (mask > 0.0) { float m = mod(gl_FragCoord.x, 3.0); vec3 mk = vec3(m<1.0?1.0:0.0, m>=1.0&&m<2.0?1.0:0.0, m>=2.0?1.0:0.0); col *= mix(vec3(1.0), 0.75 + mk*0.6, mask); }
-  if (curve > 0.05) { vec2 v = uv*(1.0-uv.yx); col *= clamp(pow(v.x*v.y*18.0, 0.22), 0.0, 1.0); }
-  col = mix(col, col*vec3(1.08,1.0,0.86), warm);
-  if (osd > 0.0) { vec4 o = texture2D(osdMap, vUv); col = mix(col, o.rgb, o.a * osd); }
-  gl_FragColor = vec4(col*bright, 1.0);
+  vec3 col = vec3(0.0); float inside = step(0.0, uv.x)*step(uv.x, 1.0)*step(0.0, uv.y)*step(uv.y, 1.0);
+  vec2 fuv = fwidth(uv);
+  if (inside > 0.5) {
+    if (mode < 0.5) col = vec3(0.012,0.014,0.016);
+    else if (mode < 1.5) {
+      float n = rand(floor(uv*res*0.5) + floor(time*60.0)); col = vec3(n*0.75 + 0.05);
+      col *= 0.85 + 0.15*sin(uv.y*40.0 + time*12.0);
+    } else if (mode < 2.5) {
+      vec2 t = uv, k = vec2(1.0);
+      float sa = scrAspect.x/scrAspect.y; float ta = texAspect.x/texAspect.y;
+      if (fit > 0.5) { if (ta > sa) k.y = ta/sa; else k.x = sa/ta; t = (t-0.5)*k + 0.5; }
+      if (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) col = vec3(0.0);
+      else {
+        vec2 size = vec2(textureSize(map, 0)), fw = fuv*k*size; float far = max(fw.x, fw.y);
+        if (far > 1.35) { vec2 q = fuv*k*0.25; col = 0.25*(texture2D(map, t+vec2(q.x,q.y*0.4)).rgb + texture2D(map, t+vec2(-q.x*0.4,q.y)).rgb + texture2D(map, t+vec2(-q.x,-q.y*0.4)).rgb + texture2D(map, t+vec2(q.x*0.4,-q.y)).rgb); }
+        else col = tap(sharp(t, size, fw), 1.0/res.x);
+      }
+      if (noise > 0.0) col += (rand(uv*res + time) - 0.5) * noise;
+    } else col = vec3(0.05,0.12,0.55);
+    if (mode > 0.5) {
+      if (scan > 0.0) { float y = uv.y*res.y, see = 1.0 - smoothstep(0.3, 0.75, fwidth(y)); col *= 1.0 - scan*mix(0.3, 1.25*(1.0 - pow(abs(sin(y*3.14159)), 1.2)), see); }
+      if (mask > 0.0) { float x = uv.x*res.x*1.5, see = 1.0 - smoothstep(0.2, 0.5, fwidth(x)); vec3 mk = 0.5 + 0.5*cos(6.28318*(vec3(x) - vec3(0.0, 0.3333, 0.6667))); col *= mix(vec3(1.0), 0.5 + mk*0.85, min(1.0, mask*3.0)*see); }
+      col = mix(col, col*vec3(1.08,1.0,0.86), warm);
+    }
+    if (curve > 0.05) { vec2 v = uv*(1.0-uv.yx); col *= clamp(pow(v.x*v.y*18.0, 0.22), 0.0, 1.0); }
+    if (osd > 0.0) { vec4 o = texture2D(osdMap, vUv); col = mix(col, o.rgb, o.a * osd); }
+    col *= bright; col = mix(col, 1.0 - 0.28*exp(-(col - 0.72)/0.28), step(0.72, col)); // bright parts ease into white
+  }
+  if (glassy > 0.0) { // the room mirrored in the glass
+    vec3 n = normalize(vN), v = normalize(vP - cameraPosition), r = reflect(v, n); r += step(abs(r), vec3(1e-4))*2e-4;
+    vec3 p = clamp(vP, vec3(-3.98,0.02,-3.48), vec3(3.98,2.78,3.48)), a = (vec3(-4.0,0.0,-3.5)-p)/r, b = (vec3(4.0,2.8,3.5)-p)/r, m = max(a,b);
+    vec3 d = p + r*min(m.x, min(m.y, m.z)) - vec3(0.0,1.35,0.0);
+    float f = 0.045 + 0.5*pow(1.0 - clamp(dot(-v, n), 0.0, 1.0), 5.0);
+    col += pow(textureLod(rdCube, d, 1.0).rgb*rdGain*f*glassy, vec3(0.4545));
+  }
+  gl_FragColor = vec4(col, 1.0);
 }`;
 
 // Screen looks. "auto" picks one by the TV's era.
@@ -156,7 +181,9 @@ export function applyFilter(screen, filterId) {
 
 export function makeScreenMaterial({ crt = true, res = [320, 240], warm = 0, w = 4, h = 3 } = {}) {
   return new THREE.ShaderMaterial({
+    name: 'rd-screen',
     uniforms: {
+      rdCube: lightUniforms.rdCube, rdGain: lightUniforms.rdGain, glassy: { value: crt ? 1 : 0.35 },
       map: { value: blackTex }, osdMap: { value: blackTex }, osd: { value: 0 }, mode: { value: 0 }, time: { value: 0 },
       curve: { value: crt ? 1 : 0 }, scan: { value: crt ? 0.28 : 0 }, mask: { value: crt ? 0.15 : 0 }, bleed: { value: crt ? 0.6 : 0 }, blur: { value: 0 }, noise: { value: 0 },
       res: { value: new THREE.Vector2(res[0], res[1]) }, bright: { value: crt ? 1.3 : 1.0 }, warm: { value: warm }, fit: { value: 1 },
@@ -181,17 +208,8 @@ function screenMesh(w, h, crt, bulge, matOpts) {
   return m;
 }
 
-// glass overlay for reflections on CRTs
-function glass(w, h, bulge, parent, z) {
-  const geo = new THREE.PlaneGeometry(w, h, 8, 6);
-  const p = geo.attributes.position;
-  for (let i = 0; i < p.count; i++) { const x = p.getX(i) / (w / 2), y = p.getY(i) / (h / 2); p.setZ(i, bulge * (1 - 0.5 * (x * x + y * y)) + 0.002); }
-  geo.computeVertexNormals();
-  const g = new THREE.Mesh(geo, new THREE.MeshPhysicalMaterial({ color: 0x000000, transparent: true, opacity: 0.18, roughness: 0.08, metalness: 0, clearcoat: 1, depthWrite: false }));
-  g.position.z = z; g.renderOrder = 2; g.name = 'glass';
-  parent.add(g);
-  return g;
-}
+// (the glass and what it mirrors are part of the screen's own shader)
+const glass = () => new THREE.Object3D();
 
 // ---------------------------------------------------------------- TVs
 export const TV_MODELS = {
@@ -326,8 +344,7 @@ export function makeTV(model) {
     scr = add(screenMesh(sw, sh, false, 0, { res: [1280, 720] })); scr.position.set(0, 0.49, 0.0262);
     box(0.012, 0.005, 0.004, mat(0xffffff, { emissive: 0xffffff, emissiveIntensity: 1.5 }), 0, 0.135, 0.026, g).name = 'led';
   }
-  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
-  scr.castShadow = false;
+  fuse(g);
   return { group: g, screen: scr, sw, sh, crt: TV_MODELS[model].crt, name: TV_MODELS[model].name, model };
 }
 
@@ -469,8 +486,7 @@ export function makeConsole(style) {
     led = box(0.006, 0.006, 0.004, ledMat(), 0.12, 0.03, 0.126, g);
     slot.position.set(0, 0.07, -0.06); cColor = 0x1b1b1d;
   }
-  power.name = 'power'; led.name = 'led';
-  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  power.name = 'power'; led.name = 'led'; fuse(g);
   return { group: g, slot, power, led, slotType: CONSOLE_MODELS[style].slot, color: cColor, name: CONSOLE_MODELS[style].name };
 }
 
@@ -483,52 +499,47 @@ export function makeGamepad(color = 0x333333) {
   box(0.024, 0.006, 0.008, dp, -0.04, 0.026, 0.0, g); box(0.008, 0.006, 0.024, dp, -0.04, 0.026, 0.0, g);
   for (const [x, z, c] of [[0.035, 0.008, 0xb02030], [0.05, -0.006, 0xb02030], [0.02, -0.004, 0x2040b0], [0.035, -0.02, 0x2040b0]]) cyl(0.0055, 0.0055, 0.006, plastic(c), x, 0.027, z, g, 12);
   box(0.012, 0.004, 0.005, dp, -0.008, 0.026, 0.01, g); box(0.012, 0.004, 0.005, dp, 0.008, 0.026, 0.01, g);
-  return g;
+  return fuse(g);
 }
 
 // ---------------------------------------------------------------- cartridges, discs, boards
+const mediaShapes = new Map(); // every cartridge of a system is the same shape: built once
 export function makeMediaObject(sys, labelMaterial) {
-  const g = new THREE.Group();
-  let labelMesh;
+  const key = JSON.stringify([sys.media, sys.cart, sys.cartColor]);
+  if (!mediaShapes.has(key)) mediaShapes.set(key, mediaShape(sys));
+  const { parts, label, dims } = mediaShapes.get(key), g = new THREE.Group();
+  for (const p of parts) g.add(p.clone());
+  const labelMesh = new THREE.Mesh(label.geometry, labelMaterial); labelMesh.position.copy(label.position); labelMesh.name = 'label'; g.add(labelMesh);
+  g.userData.dims = dims.slice();
+  return { group: g, labelMesh };
+}
+function mediaShape(sys) {
+  const g = new THREE.Group(); let dims, label;
+  const sticker = (w, h, x, y, z) => { label = new THREE.Mesh(new THREE.PlaneGeometry(w, h)); label.position.set(x, y, z); };
   if (sys.media === 'dvd') {
-    const [w, h, d] = [0.135, 0.19, 0.014];
-    rbox(w, h, d, 0.004, plastic(sys.cartColor ?? 0xf2f2f2, 0.35), 0, h / 2, 0, g);
-    labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.008, h - 0.008), labelMaterial);
-    labelMesh.position.set(0, h / 2, d / 2 + 0.0006);
-    g.add(labelMesh);
-    g.userData.dims = [w, h, d];
+    const [w, h, d] = dims = [0.135, 0.19, 0.014];
+    rbox(w, h, d, 0.004, plastic(sys.cartColor ?? 0xf2f2f2, 0.35), 0, h / 2, 0, g); sticker(w - 0.008, h - 0.008, 0, h / 2, d / 2 + 0.0006);
   } else if (sys.media === 'disc') {
-    const [w, h, d] = [0.142, 0.125, 0.01];
+    const [w, h, d] = dims = [0.142, 0.125, 0.01];
     box(w, h, d, new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, roughness: 0.05 }), 0, h / 2, 0, g);
     box(0.007, h, d * 0.98, plastic(0x111111), -w / 2 + 0.0035, h / 2, 0, g);
-    labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.012, h - 0.006), labelMaterial);
-    labelMesh.position.set(0.004, h / 2, d / 2 - 0.001);
-    g.add(labelMesh);
-    const back = box(w - 0.01, h - 0.006, 0.0006, plastic(0x222222), 0.004, h / 2, -d / 2 + 0.001, g);
-    g.userData.dims = [w, h, d];
+    sticker(w - 0.012, h - 0.006, 0.004, h / 2, d / 2 - 0.001);
+    box(w - 0.01, h - 0.006, 0.0006, plastic(0x222222), 0.004, h / 2, -d / 2 + 0.001, g);
   } else {
-    const [w, h, d] = sys.cart;
-    const c = plastic(sys.cartColor, 0.5);
+    const [w, h, d] = dims = sys.cart, c = plastic(sys.cartColor, 0.5);
     if (sys.media === 'board') {
       box(w, h, d * 0.25, mat(0x1d5a2a, { roughness: 0.6 }), 0, h / 2, 0, g);
       for (let i = 0; i < 14; i++) box(0.012 + (i % 3) * 0.006, 0.008, 0.006, plastic(0x111111), -w / 2 + 0.02 + (i % 7) * 0.025, 0.03 + Math.floor(i / 7) * 0.05, -0.004, g);
       box(w * 0.9, 0.012, d * 0.3, metal(0xd4af37), 0, 0.006, 0, g);
-    } else if (sys.media === 'card') {
-      rbox(w, h, d, d * 0.45, c, 0, h / 2, 0, g);
-    } else {
+    } else if (sys.media === 'card') rbox(w, h, d, d * 0.45, c, 0, h / 2, 0, g);
+    else {
       rbox(w, h, d, Math.min(0.004, d / 2.2), c, 0, h / 2, 0, g);
       if (sys.media === 'cart' && h > 0.09) for (let i = 0; i < 5; i++) box(w * 0.7, 0.002, 0.002, c, 0, h * 0.12 + i * 0.006, d / 2 + 0.001, g);
     }
-    const lw = sys.media === 'card' ? w * 0.92 : w * 0.82;
     const lh = sys.media === 'card' ? h * 0.88 : sys.media === 'board' ? h * 0.5 : h * 0.62;
-    labelMesh = new THREE.Mesh(new THREE.PlaneGeometry(lw, lh), labelMaterial);
-    labelMesh.position.set(0, sys.media === 'card' ? h / 2 : h - lh / 2 - h * 0.08, (sys.media === 'board' ? d * 0.125 : d / 2) + 0.0006);
-    g.add(labelMesh);
-    g.userData.dims = [w, h, d];
+    sticker(sys.media === 'card' ? w * 0.92 : w * 0.82, lh, 0, sys.media === 'card' ? h / 2 : h - lh / 2 - h * 0.08, (sys.media === 'board' ? d * 0.125 : d / 2) + 0.0006);
   }
-  labelMesh.name = 'label';
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-  return { group: g, labelMesh };
+  return { parts: [...fuse(g).children], label, dims };
 }
 
 export function makeDiscInTray(labelMaterial) {
@@ -579,7 +590,7 @@ export function labelCanvas(title, sys, img, systemName, aspect = 1.28) {
 // ---------------------------------------------------------------- furniture
 export function makeBookcase(w = 1.4, h = 2.0, d = 0.32, shelves = 5) {
   const g = new THREE.Group();
-  const wood = mat(0xffffff, { map: woodTex('#3a2414', '#1d1109', 'bookcase'), roughness: 0.55 });
+  const wood = mat(0xffffff, { map: woodTex('#5a3a22', '#2c1a0e', 'bookcase'), roughness: 0.55 });
   const t = 0.025;
   box(t, h, d, wood, -w / 2 + t / 2, h / 2, 0, g); box(t, h, d, wood, w / 2 - t / 2, h / 2, 0, g);
   box(w, t, d, wood, 0, h - t / 2, 0, g); box(w, 0.06, d, wood, 0, 0.03, 0, g);
@@ -591,7 +602,7 @@ export function makeBookcase(w = 1.4, h = 2.0, d = 0.32, shelves = 5) {
     if (i > 0) box(w - 2 * t, t, d - 0.01, wood, 0, y, 0.005, g);
     slots.push({ y: y + (i > 0 ? t / 2 : 0), height: gap - t, x0: -w / 2 + t + 0.01, x1: w / 2 - t - 0.01, z: 0.02 });
   }
-  return { group: g, slots };
+  return { group: fuse(g), slots };
 }
 
 export function makeTurntable() {
@@ -618,7 +629,7 @@ export function makeTurntable() {
   const button = cyl(0.016, 0.016, 0.012, metal(0xcfcfd4, 0.3), -0.18, 0.1, 0.14, g); button.name = 'button';
   const led = cyl(0.004, 0.004, 0.004, mat(0x200000, { emissive: 0xff3010, emissiveIntensity: 0 }), -0.15, 0.095, 0.14, g, 8); led.name = 'ttled';
   const strobe = box(0.03, 0.01, 0.004, mat(0x111111), 0.19, 0.06, 0.181, g);
-  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  fuse(g);
   return { group: g, platter, recordMount, arm: pivot, button, led };
 }
 
@@ -640,7 +651,7 @@ export function makeModem() {
   const leds = MODEM_LEDS.map((n, i) => {
     const m = new THREE.MeshStandardMaterial({ color: 0x220800, emissive: n === 'MR' ? 0x30ff50 : 0xff5020, emissiveIntensity: 0, roughness: 0.3 });
     const l = cyl(0.0035, 0.0035, 0.004, m, -0.0844 + i * 0.0242, 0.0255, 0.0835, g, 10); l.rotation.x = Math.PI / 2;
-    return { name: n, mat: m };
+    l.name = 'lamp'; l.visible = false; return { name: n, mat: m, mesh: l };
   });
   // speaker grille slots on the lid, a little brand-free badge, rubber feet
   for (let i = 0; i < 6; i++) box(0.05, 0.0012, 0.004, dark, 0.07, 0.0465 - i * 0.0007, -0.04 + i * 0.01, g).rotation.x = -0.06;
@@ -648,7 +659,7 @@ export function makeModem() {
   for (const [x, z] of [[-0.1, -0.06], [0.1, -0.06], [-0.1, 0.06], [0.1, 0.06]]) cyl(0.008, 0.008, 0.003, dark, x, 0.0015, z, g, 10);
   // phone cord out the back
   const cord = cyl(0.0025, 0.0025, 0.08, plastic(0xcfc8b6), 0.08, 0.012, -0.11, g, 8); cord.rotation.x = Math.PI / 2;
-  g.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  fuse(g);
   return { group: g, leds, name: 'Dial-up modem' };
 }
 
@@ -676,7 +687,6 @@ export function makeSleeve(coverTex) {
   front.position.set(0, s / 2, 0.0028); front.name = 'cover'; g.add(front);
   const back = front.clone(); back.rotation.y = Math.PI; back.position.z = -0.0028; g.add(back);
   g.userData.dims = [s, s, 0.005];
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
   return g;
 }
 
@@ -684,13 +694,13 @@ export function makeSpeaker() {
   const g = new THREE.Group();
   const wood = mat(0xffffff, { map: woodTex('#4a2e17', '#24150a', 'spk'), roughness: 0.5 });
   box(0.24, 0.38, 0.24, wood, 0, 0.19, 0, g);
-  box(0.21, 0.35, 0.005, mat(0xffffff, { map: cloth('#2a2724') }), 0, 0.19, 0.121, g);
-  return g;
+  box(0.21, 0.35, 0.005, mat(0xffffff, { map: cloth('#45403a') }), 0, 0.19, 0.121, g);
+  return fuse(g);
 }
 
 // generic poster frame
 export function makePoster(tex, w, h) {
-  const g = new THREE.Group();
+  const g = new THREE.Group(); g.userData.noBake = true;
   box(w + 0.03, h + 0.03, 0.015, plastic(0x111111), 0, 0, 0, g);
   const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.7 }));
   p.position.z = 0.0085; g.add(p);
@@ -745,17 +755,17 @@ export function makeRoom(custom = {}, style = null) {
     c.fillStyle = 'rgba(255,220,160,0.05)'; for (let y = 0; y < h; y += 64) for (let x = 0; x < w; x += 64) { c.beginPath(); c.arc(x + 32 + ((y / 64) % 2) * 16, y + 32, 6, 0, 7); c.fill(); }
   }, 'wallpaper', [10, 3]);
   if (custom.wallpaper) { wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping; wallTex.repeat.set(6, 2); }
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), styleMat(S.floor, [4, 4], 0.6) || mat(0xffffff, { map: floorTex, roughness: 0.6 }));
-  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; floor.name = 'floor'; g.add(floor);
-  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(W, D), styleMat(S.ceiling, [4, 4], 0.95) || mat(0xe8e4dc, { roughness: 0.95 }));
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), shellMat(styleMat(S.floor, [4, 4], 0.6) || mat(0xffffff, { map: floorTex, roughness: 0.6 })));
+  floor.rotation.x = -Math.PI / 2; floor.name = 'floor'; g.add(floor);
+  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(W, D), shellMat(styleMat(S.ceiling, [4, 4], 0.95) || mat(0xe8e4dc, { roughness: 0.95 })));
   ceil.rotation.x = Math.PI / 2; ceil.position.y = H; g.add(ceil);
-  const wallM = styleMat(S.wall, [6, 2], 0.9) || mat(0xffffff, { map: wallTex, roughness: 0.9 });
-  const baseM = styleMat(S.baseboard, [8, 1], 0.55) || mat(0xece6da);
-  const wainM = styleMat(S.wainscot, [8, 1], 0.8), wainH = S.wainscot?.height ?? 1;
+  const wallM = shellMat(styleMat(S.wall, [6, 2], 0.9) || mat(0xffffff, { map: wallTex, roughness: 0.9 }));
+  const baseM = shellMat(styleMat(S.baseboard, [8, 1], 0.55) || mat(0xece6da));
+  const wain0 = styleMat(S.wainscot, [8, 1], 0.8), wainM = wain0 && shellMat(wain0), wainH = S.wainscot?.height ?? 1;
   const walls = [[0, -D / 2, 0, W], [0, D / 2, Math.PI, W], [-W / 2, 0, Math.PI / 2, D], [W / 2, 0, -Math.PI / 2, D]];
   for (const [x, z, ry, len] of walls) {
-    const w = new THREE.Mesh(new THREE.PlaneGeometry(len, H), wallM); w.position.set(x, H / 2, z); w.rotation.y = ry; w.receiveShadow = true; w.name = 'wall'; g.add(w);
-    if (wainM) { const p = new THREE.Mesh(new THREE.PlaneGeometry(len, wainH), wainM); p.position.set(x + Math.sin(ry) * 0.006, wainH / 2, z + Math.cos(ry) * 0.006); p.rotation.y = ry; p.receiveShadow = true; p.name = 'wall'; g.add(p); }
+    const w = new THREE.Mesh(new THREE.PlaneGeometry(len, H), wallM); w.position.set(x, H / 2, z); w.rotation.y = ry; w.name = 'wall'; g.add(w);
+    if (wainM) { const p = new THREE.Mesh(new THREE.PlaneGeometry(len, wainH), wainM); p.position.set(x + Math.sin(ry) * 0.006, wainH / 2, z + Math.cos(ry) * 0.006); p.rotation.y = ry; p.name = 'wall'; g.add(p); }
     const bb = box(len, 0.1, 0.02, baseM, 0, 0.05, 0, g); bb.position.set(x + Math.sin(ry) * 0.01, 0.05, z + Math.cos(ry) * 0.01); bb.rotation.y = ry;
   }
   // window with night sky
@@ -770,7 +780,7 @@ export function makeRoom(custom = {}, style = null) {
   win.position.set(-1.6, 1.6, D / 2 - 0.01); win.rotation.y = Math.PI; wg.add(win);
   const fr = plastic(0xf2efe8, 0.6);
   for (const [w, h, x, y] of [[1.7, 0.05, 0, 0.575], [1.7, 0.05, 0, -0.575], [0.05, 1.2, 0.825, 0], [0.05, 1.2, -0.825, 0], [0.03, 1.1, 0, 0], [1.6, 0.03, 0, 0]]) box(w, h, 0.04, fr, -1.6 - x, 1.6 + y, D / 2 - 0.02, wg);
-  box(1.8, 0.04, 0.15, fr, -1.6, 1.0, D / 2 - 0.07, wg);
+  box(1.8, 0.04, 0.15, fr, -1.6, 1.0, D / 2 - 0.07, wg); win.name = 'window'; fuse(wg);
   // rug (style: false = none, or { texture, size, position, round } replaces it; hide 'rug' drops only the built-in one)
   const R = S.rug && typeof S.rug === 'object' ? S.rug : null;
   if (S.rug !== false && (R || !S.hide?.includes('rug'))) {
@@ -781,10 +791,10 @@ export function makeRoom(custom = {}, style = null) {
     }, 'rug');
     const [rw, rd] = R?.size || [3.2, 2.4], [rx, rz] = R?.position || [0, -0.4];
     const rugGeo = R?.round ? new THREE.CircleGeometry(0.5, 64).scale(rw, rd, 1) : new THREE.PlaneGeometry(rw, rd);
-    const rug = new THREE.Mesh(rugGeo, mat(R?.color || 0xffffff, { map: styleTex(R, [1, 1]) || rugTex, roughness: R?.roughness ?? 1 }));
-    rug.rotation.x = -Math.PI / 2; rug.position.set(rx, 0.004, rz); rug.receiveShadow = true; rug.name = 'floor'; g.add(rug);
+    const rug = new THREE.Mesh(rugGeo, shellMat(mat(R?.color || 0xffffff, { map: styleTex(R, [1, 1]) || rugTex, roughness: R?.roughness ?? 1 })));
+    rug.rotation.x = -Math.PI / 2; rug.position.set(rx, 0.004, rz); rug.name = 'floor'; g.add(rug);
   }
-  return { group: g, W, D, H };
+  return { group: g, W, D, H, mats: { floor: floor.material, ceiling: ceil.material, wall: wallM, wainscot: wainM, wainH } };
 }
 
 export function makeCouch() {
@@ -794,7 +804,7 @@ export function makeCouch() {
   rbox(2.0, 0.5, 0.22, 0.08, f, 0, 0.62, 0.34, g);
   for (const s of [-1, 1]) rbox(0.22, 0.6, 0.9, 0.08, f, s * 0.95, 0.3, 0, g);
   for (const s of [-1, 0, 1]) rbox(0.6, 0.12, 0.62, 0.05, f, s * 0.6, 0.47, -0.06, g);
-  return g;
+  return fuse(g);
 }
 
 export function makeTable(w, h, d, woodKey = 'table', color = '#6a4426') {
@@ -802,18 +812,18 @@ export function makeTable(w, h, d, woodKey = 'table', color = '#6a4426') {
   const wood = mat(0xffffff, { map: woodTex(color, '#2a170a', woodKey), roughness: 0.45 });
   box(w, 0.04, d, wood, 0, h - 0.02, 0, g);
   for (const [x, z] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) box(0.05, h - 0.04, 0.05, wood, x * (w / 2 - 0.05), (h - 0.04) / 2, z * (d / 2 - 0.05), g);
-  return g;
+  return fuse(g);
 }
 
 export function makeLowStand(w = 3.6, h = 0.5, d = 0.5) {
   const g = new THREE.Group();
-  const wood = mat(0xffffff, { map: woodTex('#2e2018', '#140c08', 'stand'), roughness: 0.5 });
+  const wood = mat(0xffffff, { map: woodTex('#4a3222', '#24150c', 'stand'), roughness: 0.5 });
   box(w, 0.04, d, wood, 0, h - 0.02, 0, g);
   box(w, 0.04, d, wood, 0, 0.06, 0, g);
   box(w - 0.04, 0.03, d - 0.04, wood, 0, h / 2, 0, g);
   for (const x of [-w / 2 + 0.02, -w / 6, w / 6, w / 2 - 0.02]) box(0.04, h - 0.04, d, wood, x, h / 2, 0, g);
   box(w, h, 0.02, wood, 0, h / 2, -d / 2 + 0.01, g);
-  return g;
+  return fuse(g);
 }
 
 export function makeLamp() {
@@ -821,9 +831,8 @@ export function makeLamp() {
   cyl(0.12, 0.14, 0.03, metal(0x222222), 0, 0.015, 0, g);
   cyl(0.012, 0.012, 1.5, metal(0x8a7a5a), 0, 0.78, 0, g, 10);
   const shade = cyl(0.13, 0.2, 0.25, mat(0xf2e2c0, { emissive: 0xffcc88, emissiveIntensity: 0.6, side: THREE.DoubleSide, roughness: 1 }), 0, 1.55, 0, g, 24);
-  shade.castShadow = false;
-  const l = new THREE.PointLight(0xffc787, 6, 7, 1.6); l.position.set(0, 1.5, 0); l.castShadow = true; l.shadow.mapSize.set(1024, 1024); l.shadow.bias = -0.002; g.add(l);
-  return g;
+  const l = new THREE.PointLight(0xffc787, 6, 7, 1.6); l.position.set(0, 1.5, 0); l.userData.main = true; l.userData.rad = 0.14; g.add(l); g.userData.noBake = true; shade.userData.lamp = true; shade.name = 'shade';
+  return fuse(g);
 }
 
 export function makeMotionRemote(withNunchuk = false) {
@@ -844,8 +853,7 @@ export function makeMotionRemote(withNunchuk = false) {
     const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(0, 0.02, 0.07), new THREE.Vector3(-0.02, 0.006, 0.11), new THREE.Vector3(-0.09, 0.004, 0.1), new THREE.Vector3(-0.11, 0.012, 0.03)]);
     const cable = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.0025, 6), plastic(0xeeeeee)); n.add(cable);
   }
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-  return g;
+  return fuse(g);
 }
 
 // channel number / input name overlay drawn onto the screen

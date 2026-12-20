@@ -13,7 +13,7 @@ export function spineMesh(w, h, draw) {
   if (!pg || pg.n >= COLS * ROWS) {
     const c = document.createElement('canvas'); c.width = PAGE_W; c.height = PAGE_H;
     const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
-    pg = { ctx: c.getContext('2d'), tex: t, n: 0, mat: new THREE.MeshBasicMaterial({ map: t, toneMapped: false, color: 0xbbbbbb }) };
+    pg = { ctx: c.getContext('2d'), tex: t, n: 0, mat: new THREE.MeshStandardMaterial({ map: t, roughness: 0.85, emissive: 0xffffff, emissiveMap: t, emissiveIntensity: 0.1 }) };
     pages.push(pg);
   }
   const i = pg.n++, x = (i % COLS) * (CELL_W + 8) + 4, y = Math.floor(i / COLS) * CELL_H;
@@ -30,6 +30,10 @@ export function spineMesh(w, h, draw) {
 const NEAR = 1.0; // closer than this (to a bookcase) the stand-ins use the full models, further away plain boxes
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 const unitBox = new THREE.BoxGeometry(1, 1, 1);
+function tinted(g) { // a plain box in the shape's own colour (its colours live in the shape: js/fuse.js)
+  const b = unitBox.clone(), c = g.attributes.color, o = new Float32Array(72); for (let i = 0; i < 24; i++) { o[i * 3] = c.getX(0); o[i * 3 + 1] = c.getY(0); o[i * 3 + 2] = c.getZ(0); }
+  b.setAttribute('color', new THREE.BufferAttribute(o, 3)); return b;
+}
 
 export function createShelf(scene) {
   const holder = new THREE.Group(); holder.name = 'shelf-holder'; // deliberately never added to the scene
@@ -65,9 +69,9 @@ export function createShelf(scene) {
       for (const list2 of groups.values()) {
         const { geometry: g, material } = list2[0].o;
         const tris = (g.index ? g.index.count : g.attributes.position.count) / 3;
-        const hi = new THREE.InstancedMesh(g, material, list2.length); hi.castShadow = hi.receiveShadow = true;
+        const hi = new THREE.InstancedMesh(g, material, list2.length);
         const heavy = tris > 24;
-        const lo = heavy ? new THREE.InstancedMesh(unitBox, material, list2.length) : hi;
+        const lo = heavy ? new THREE.InstancedMesh(material.vertexColors ? tinted(g) : unitBox, material, list2.length) : hi;
         if (!g.boundingBox) g.computeBoundingBox();
         const s = g.boundingBox.getSize(new THREE.Vector3()), ctr = g.boundingBox.getCenter(new THREE.Vector3());
         const fit = new THREE.Matrix4().makeTranslation(ctr.x, ctr.y, ctr.z).multiply(new THREE.Matrix4().makeScale(s.x || 1e-5, s.y || 1e-5, s.z || 1e-5));
@@ -131,5 +135,5 @@ export function createShelf(scene) {
     }
     return best;
   }
-  return { build, park, stash, isParked, update, raycast, holder };
+  return { build, park, stash, isParked, update, raycast, holder, parked };
 }

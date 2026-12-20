@@ -3,9 +3,10 @@
 // with your own .glb models and rename anything. Packages never leave your machine.
 import { rangeStyle } from './lightgun.js';
 import * as THREE from 'three';
+import { fuse } from './fuse.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { mat, box, makeScreenMaterial } from './models.js';
+import { mat, box, cyl, canvasTex, makeScreenMaterial } from './models.js';
 
 // ---------------------------------------------------------------- default hardware
 // kind: console (plugs into a TV) | handheld (own screen, pick up to play) | cabinet (own screen, floor-standing)
@@ -93,7 +94,7 @@ export async function applyPackages(sources) {
         const prev = PKG[sec][id] || {}, e = { ...prev, ...entry };
         for (const k of ['color', 'accent', 'cartColor']) if (k in entry) { const c = colorOf(entry[k]); if (c !== undefined) e[k] = c; else if (k in prev) e[k] = prev[k]; else delete e[k]; }
         if (entry.model) {
-          try { e._url = await src.resolve(entry.model); await loadGLB(e._url); }
+          try { e._url = await src.resolve(entry.model); await loadGLB(e._url, entry.label); }
           catch (err) { PKG.errors.push(`${src.id}: ${entry.model}: ${err.message || err}`); if (prev._url) e._url = prev._url; else delete e._url; } // keep the earlier package's model
         }
         PKG[sec][id] = e;
@@ -150,9 +151,14 @@ function colorOf(v) {
 const vec3 = (v) => (Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every(Number.isFinite) ? v.slice(0, 3) : null);
 const rotOf = (r) => (vec3(r) || (Number.isFinite(r) ? [0, r, 0] : null))?.map((d) => THREE.MathUtils.degToRad(d)) || null;
 function deepMerge(a, b) { for (const [k, v] of Object.entries(b)) { if (v && typeof v === 'object' && !Array.isArray(v)) { a[k] = a[k] || {}; deepMerge(a[k], v); } else a[k] = v; } return a; }
-async function loadGLB(url) {
+// parts code looks for by name, or moves, stay separate when a model's other parts are joined
+const KEEP = 'slot|power|reset|led|lid|screen|label|spine|cord|av_|pad_port|lamp|door|tray|needle|arm|platter';
+const safeName = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+async function loadGLB(url, label) {
   if (glbCache.has(url)) return glbCache.get(url);
   const gltf = await loader.loadAsync(url);
+  gltf.scene.traverse((o) => { if (o.isMesh && !o.geometry.attributes.normal) o.geometry.computeVertexNormals(); });
+  if (!gltf.animations?.length) fuse(gltf.scene, new RegExp(`^(${KEEP}${label ? '|' + safeName(label) : ''})`, 'i'));
   await slim(gltf.scene);
   glbCache.set(url, gltf.scene);
   return gltf.scene;
@@ -162,7 +168,7 @@ function instance(entry) {
   const tpl = glbCache.get(entry._url);
   if (!tpl) return null;
   const root = tpl.clone(true);
-  root.traverse((o) => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; if (o.material) { const share = o.material.uuid; o.material = o.material.clone(); o.material.userData = { ...o.material.userData, shareKey: share }; } } });
+  root.traverse((o) => { if (o.isMesh) { if (o.material) { const share = o.material.uuid; o.material = o.material.clone(); o.material.userData = { ...o.material.userData, shareKey: share }; } } });
   const holder = new THREE.Group();
   if (vec3(entry.scale)) root.scale.fromArray(vec3(entry.scale)); else if (Number.isFinite(entry.scale) && entry.scale > 0) root.scale.setScalar(entry.scale);
   if (rotOf(entry.rotation)) root.rotation.set(...rotOf(entry.rotation));
@@ -205,6 +211,43 @@ function useMeshAsScreen(mesh, crt) {
 }
 
 // ---------------------------------------------------------------- consoles / handhelds / cabinets
+// An upright arcade cabinet: shaped side panels with striped art, glowing marquee, sunken screen, control deck, coin door.
+function cabinetBody(g, w, h, d, body, acc) {
+  const F = d / 2, t = 0.022, black = mat(0x0b0b0d, { roughness: 0.5 }), trim = mat(0x1a1a1c, { roughness: 0.3 }), chrome = mat(0xb8bcc4, { roughness: 0.25, metalness: 0.8 });
+  // the outline of a side panel, front to the right
+  const pts = [[-F, 0], [F - 0.03, 0], [F - 0.03, 0.82], [F + 0.22, 0.9], [F + 0.24, 0.97], [F - 0.02, 1.08], [F - 0.09, 1.56], [F + 0.02, 1.64], [F + 0.02, h - 0.04], [F - 0.06, h], [-F + 0.05, h], [-F, h - 0.1]];
+  const shape = new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x, y)));
+  const side = new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: false, curveSegments: 1 });
+  const art = canvasTex(256, 512, (c, W, H) => {
+    c.fillStyle = '#12143a'; c.fillRect(0, 0, W, H);
+    const bands = ['#ff2a6d', '#ff7a2a', '#ffd23a', '#2ad0c8', '#3a6bff'];
+    bands.forEach((b, i) => { c.strokeStyle = b; c.lineWidth = 20; c.beginPath(); c.moveTo(-20, H * 0.98 - i * 24); c.bezierCurveTo(W * 0.5, H * 0.95 - i * 24, W * 0.35, H * 0.4 - i * 24, W + 20, H * 0.3 - i * 24); c.stroke(); });
+    c.fillStyle = 'rgba(255,255,255,.75)'; for (let i = 0; i < 46; i++) c.fillRect((i * 97) % W, (i * 61) % (H * 0.42), 2 + (i % 3 === 0), 2 + (i % 3 === 0));
+    c.fillStyle = '#ffd23a'; c.beginPath(); c.arc(W * 0.32, H * 0.22, 34, 0, 7); c.fill(); c.fillStyle = '#12143a'; for (let i = 0; i < 4; i++) c.fillRect(W * 0.1, H * 0.225 + i * 9, W * 0.45, 2 + i);
+  }, 'cabinet-side');
+  const artMat = mat(0xffffff, { map: art, roughness: 0.4 });
+  { const u = side.attributes.uv, p = side.attributes.position; for (let i = 0; i < u.count; i++) u.setXY(i, (p.getX(i) + F) / (d + 0.24), p.getY(i) / h); }
+  for (const s of [-1, 1]) { const m = new THREE.Mesh(side, artMat); m.rotation.y = -Math.PI / 2; m.position.x = s > 0 ? w / 2 : -w / 2 + t; g.add(m); }
+  const W = w - 2 * t, slab = (y0, z0, y1, z1, m, th = 0.02) => { const l = Math.hypot(y1 - y0, z1 - z0), b = box(W, l, th, m, 0, (y0 + y1) / 2, (z0 + z1) / 2, g); b.rotation.x = Math.atan2(z1 - z0, y1 - y0); return b; };
+  box(W, h - 0.1, 0.02, black, 0, (h - 0.1) / 2, -F + 0.02, g); box(W, 0.02, d - 0.12, black, 0, h - 0.015, 0, g);
+  slab(0, F - 0.05, 0.82, F - 0.05, body); slab(0.82, F - 0.05, 0.9, F + 0.2, body);
+  box(W, 0.085, 0.02, acc, 0, 0.935, F + 0.21, g);
+  const deck = slab(0.965, F + 0.215, 1.075, F - 0.04, acc); // the control deck, tilted towards you
+  const onDeck = (o, x, v) => { o.position.x = x; deck.updateMatrix(); o.position.copy(new THREE.Vector3(x, v, 0.016).applyMatrix4(deck.matrix)); o.rotation.x = deck.rotation.x + Math.PI / 2; g.add(o); return o; };
+  for (const p of [-0.14, 0.12]) { const c = p < 0 ? 0xe02020 : 0x2a6bff;
+    onDeck(cyl(0.02, 0.022, 0.006, trim, 0, 0, 0, null, 20), p - 0.05, 0); const st = onDeck(cyl(0.004, 0.004, 0.06, chrome, 0, 0, 0, null, 8), p - 0.05, 0), up = new THREE.Vector3(0, 0.035, 0).applyEuler(st.rotation); st.position.add(up);
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.016, 14, 10), mat(c, { roughness: 0.2 })); ball.position.copy(st.position).add(up); g.add(ball);
+    for (let i = 0; i < 3; i++) { const k = onDeck(cyl(0.0125, 0.0125, 0.012, mat([c, 0xf2c522, 0xf2f2f2][i], { roughness: 0.25 }), 0, 0, 0, null, 16), p + 0.01 + i * 0.034, 0.012 * Math.sin(i * 1.2)); k.position.y += 0.002; } }
+  slab(1.08, F - 0.06, 1.56, F - 0.125, black, 0.01).position.z -= 0.035; // behind the glass
+  slab(1.56, F - 0.11, 1.64, F - 0.0, trim);
+  for (const x of [-0.16, 0.16]) for (let i = 0; i < 5; i++) box(0.09, 0.003, 0.004, black, x, 1.585 + i * 0.01, F - 0.07 + i * 0.013, g);
+  const mq = canvasTex(512, 160, (c, A, B) => { const gr = c.createLinearGradient(0, 0, A, 0); gr.addColorStop(0, '#ff2a6d'); gr.addColorStop(0.5, '#ffb52a'); gr.addColorStop(1, '#2ac8ff'); c.fillStyle = gr; c.fillRect(0, 0, A, B); c.fillStyle = 'rgba(10,8,40,.82)'; c.beginPath(); c.roundRect(16, 14, A - 32, B - 28, 18); c.fill(); c.textAlign = 'center'; c.textBaseline = 'middle'; c.font = 'italic 900 92px "Arial Black", Impact, sans-serif'; c.lineWidth = 10; c.strokeStyle = '#ff2a6d'; c.strokeText('ARCADE', A / 2, B / 2 + 4); c.fillStyle = '#ffe9a8'; c.fillText('ARCADE', A / 2, B / 2 + 4); }, 'cabinet-marquee');
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(W, h - 0.04 - 1.65), new THREE.MeshStandardMaterial({ map: mq, emissive: 0xffffff, emissiveMap: mq, emissiveIntensity: 0.9, roughness: 0.4 })); m.position.set(0, (h - 0.04 + 1.65) / 2, F + 0.012); m.name = 'marquee'; g.add(m);
+  box(W, h - 0.04 - 1.65, 0.02, trim, 0, (h - 0.04 + 1.65) / 2, F - 0.001, g);
+  box(0.26, 0.34, 0.012, trim, 0, 0.42, F - 0.036, g); box(0.24, 0.32, 0.008, black, 0, 0.42, F - 0.03, g); // coin door
+  for (const x of [-0.055, 0.055]) { box(0.07, 0.1, 0.008, chrome, x, 0.48, F - 0.026, g); box(0.004, 0.028, 0.01, black, x, 0.5, F - 0.023, g); box(0.03, 0.03, 0.01, mat(0xd02818, { roughness: 0.3 }), x, 0.455, F - 0.023, g); box(0.05, 0.05, 0.006, chrome, x, 0.34, F - 0.026, g); }
+  box(W, 0.1, 0.012, black, 0, 0.05, F - 0.034, g); // kick plate
+}
 export function makeHardware(system, label) {
   const base = HARDWARE[system] || HARDWARE.nes;
   const entry = PKG.hardware[system];
@@ -217,11 +260,7 @@ export function makeHardware(system, label) {
 
   if (inst) g.add(inst.root);
   else if (spec.kind === 'cabinet') {
-    box(w, h, d, body, 0, h / 2, 0, g);
-    box(w + 0.01, 0.16, d * 0.55, acc, 0, h - 0.12, -d * 0.2, g);            // marquee
-    const panel = box(w, 0.06, 0.28, acc, 0, 0.95, d / 2 + 0.1, g); panel.rotation.x = 0.15; // control panel
-    box(0.025, 0.06, 0.025, mat(0xe02020), -0.15, 1.0, d / 2 + 0.1, g);    // stick
-    for (let i = 0; i < 6; i++) box(0.022, 0.012, 0.022, mat([0xe0c020, 0x20a040, 0x2050d0][i % 3]), 0.02 + (i % 3) * 0.05, 0.99, d / 2 + 0.07 + Math.floor(i / 3) * 0.05, g);
+    cabinetBody(g, w, h, d, body, acc);
   } else if (spec.kind === 'handheld') {
     box(w, h, d, body, 0, h / 2, 0, g);
     box(0.02, 0.006, 0.02, acc, -w * 0.3, h * 0.25, d / 2 + 0.002, g);     // d-pad
@@ -242,7 +281,7 @@ export function makeHardware(system, label) {
       sw = scw; sh = sch;
       screen = screenPlane(sw, sh, crt);
       if (spec.screenPos) screen.position.fromArray(spec.screenPos);
-      else if (spec.kind === 'cabinet') { screen.position.set(0, 1.32, d / 2 - 0.08); screen.rotation.x = -0.12; box(w * 0.9, 0.5, 0.02, mat(0x050505), 0, 1.32, d / 2 - 0.095, g).rotation.x = -0.12; }
+      else if (spec.kind === 'cabinet') { screen.position.set(0, 1.32, d / 2 - 0.113); screen.rotation.x = -0.135; }
       else screen.position.set(0, h * (spec.portrait ? 0.5 : 0.62), d / 2 + 0.0015);
       if (rotOf(spec.screenRot)) screen.rotation.set(...rotOf(spec.screenRot));
       g.add(screen);
@@ -287,7 +326,7 @@ export function makeHardware(system, label) {
   const lidNode = spec.slot === 'lid' ? inst?.find('lid') : null;
   const lid = lidNode ? { node: lidNode, rest: lidNode.quaternion.clone(), axis: new THREE.Vector3().fromArray(spec.lid?.axis || [1, 0, 0]).normalize(), angle: THREE.MathUtils.degToRad(spec.lid?.angle ?? -75), t: 0, target: 0 } : null;
 
-  g.traverse((o) => { if (o.isMesh && o !== screen) o.castShadow = o.receiveShadow = true; });
+  if (!inst) fuse(g);
   const name = nameFor('consoles', system, label);
   return {
     group: g, slot, power, reset, led, avOut, padPorts, screen, sw, sh, crt: spec.kind === 'cabinet',
@@ -306,7 +345,7 @@ export function makeController(system, type, color) {
   else if (type === 'remote') { box(0.036, 0.03, 0.15, mat(0xf2f2f0, { roughness: 0.3 }), 0, 0.015, 0, g); box(0.012, 0.004, 0.012, mat(0x40a0ff), 0, 0.032, -0.04, g); }
   else if (type === 'stick') { box(0.08, 0.03, 0.08, mat(0x161616), 0, 0.015, 0, g); box(0.012, 0.06, 0.012, mat(0x222222), 0, 0.06, 0, g); box(0.014, 0.008, 0.014, mat(0xc02020), -0.025, 0.033, -0.025, g); cordAt = [0, 0.015, -0.04]; }
   else { box(0.13, 0.025, 0.06, mat(color ?? 0x333333, { roughness: 0.4 }), 0, 0.0125, 0, g); box(0.024, 0.006, 0.024, mat(0x111111), -0.04, 0.027, 0, g); box(0.012, 0.006, 0.012, mat(0xb02030), 0.035, 0.027, 0.005, g); box(0.012, 0.006, 0.012, mat(0x2040b0), 0.05, 0.027, -0.008, g); }
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  if (!inst) fuse(g);
   return { group: g, cordAt: new THREE.Vector3().fromArray(cordAt), wireless: entry?.wireless ?? type === 'remote', cordColor: entry?.cordColor, cordRadius: entry?.cordRadius };
 }
 
@@ -374,7 +413,6 @@ export function makePackageMedia(system, labelMaterial) {
   }
   const bb = new THREE.Box3().setFromObject(g), s = bb.getSize(new THREE.Vector3());
   g.userData.dims = entry.dims || [s.x, s.y, s.z];
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
   return { group: g, labelMesh };
 }
 
@@ -384,12 +422,11 @@ export function makePlug(color = 0xe8c020) {
   const g = new THREE.Group();
   box(0.014, 0.014, 0.04, mat(0x151515), 0, 0, 0, g);
   box(0.008, 0.008, 0.012, mat(color, { metalness: 0.6, roughness: 0.3 }), 0, 0, -0.026, g);
-  g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-  return g;
+  return fuse(g);
 }
 // A sagging cord between two world points. Rebuilt only when an end moves.
 export class Cord {
-  constructor(scene, radius = 0.004, color) { this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), color != null ? mat(typeof color === 'string' ? parseInt(color.replace('#', '0x')) : color, { roughness: 0.6 }) : cableMat); this.mesh.castShadow = true; this.r = radius; this.key = ''; scene.add(this.mesh); }
+  constructor(scene, radius = 0.004, color) { this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), color != null ? mat(typeof color === 'string' ? parseInt(color.replace('#', '0x')) : color, { roughness: 0.6 }) : cableMat); this.r = radius; this.key = ''; scene.add(this.mesh); }
   update(a, b, floorY = null) {
     const k = a.x.toFixed(3) + a.y.toFixed(3) + a.z.toFixed(3) + b.x.toFixed(3) + b.y.toFixed(3) + b.z.toFixed(3);
     if (k === this.key) return; this.key = k;
