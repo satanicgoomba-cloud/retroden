@@ -67,7 +67,18 @@ A second headset (or computer) opens the same Wi-Fi address, enters the same 6-d
 
 - Browser games run on player 1's device, which sends the picture and sound through the Mac (`js/share.js`, `helper/party.js`). Arcade light gun games run on the Mac while two of you play, because the browser's emulator has only one pointer.
 - Wii light gun games: each player has their own Wii Remote in Dolphin. In The House of the Dead, player 2 joins with Start (right stick click).
-- Not shared: web TVs, records playing, voice. The room stays the first player's; nothing is saved to the guest's.
+- **Swap players 1 and 2** is in the game's Save menu (hold the left stick). Names and colours are on the start screen and in the Room tab.
+- **Voice chat:** each player switches on their own microphone (start screen or Room tab). It goes straight from headset to headset; the Mac only connects the two. Allow the microphone once outside VR.
+- **Web TVs** show the same page to both, and both can use it. **Records** turn on both sides, but Spotify only plays in one place per account, so you both hear it only if you each log in with your own.
+- The room stays the first player's; nothing is saved to the guest's. Both need helper 1.11 or later for web TVs and swapping.
+
+## Handy things
+
+- **Continue** on the start screen goes back to your last game on the same TV, from your saved state if you like.
+- **Games tab:** Search (types on the VR keyboard), Recent, and a star for favourites. They're kept on the device you use.
+- **Save states** work in browser games, and since helper 1.11 in arcade and Wii games on the Mac. One per game.
+- **Options tab:** light gun aim correction, aiming dot, vibration strength.
+- **Room tab:** undo the last move (Z on a keyboard), lights (L, or click the stick of the hand holding the TV remote), and Status, which shows whether the Mac answers, the helper's version, what's missing and the last problem.
 
 ## Sitting down and the TV remote
 

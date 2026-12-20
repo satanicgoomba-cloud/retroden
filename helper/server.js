@@ -15,7 +15,7 @@ const { createWii } = require('./wii');
 const { createArcade } = require('./arcade');
 const { createParty } = require('./party');
 
-const VERSION = '1.10.0';
+const VERSION = '1.11.0';
 const HOME = os.homedir();
 const STATE_DIR = process.env.RETRODEN_HOME || path.join(HOME, '.retroden');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
@@ -502,7 +502,7 @@ async function handle(req, res, wifi) {
   try {
     switch (u.pathname) {
       case '/api/status':
-        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade', 'party'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
+        return send(res, 200, { ok: true, app: 'retroden-helper', version: VERSION, config: pubConfig(), driveDetected: !!detectDriveRoot(), retroarch: fs.existsSync(config.retroarchApp), dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), dolphinCore: !!findCore('wii'), nativeRunning: !!nativeProc, checks: { dolphin: fs.existsSync(config.dolphinApp || '/Applications/Dolphin.app'), ffmpeg: ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].some((f) => fs.existsSync(f)), arcade: fs.existsSync(path.join(config.coresDir, 'fbneo_libretro.dylib')), chrome: web.status().chrome }, features: ['proxy', 'shows', 'durations', 'packages', 'wifi', 'web', 'rooms', 'wii', 'arcade', 'party', 'states'], web: web.status(), wifi: wifi ? { on: true } : wifiStatus() });
       case '/api/config': {
         if (req.method !== 'POST') return send(res, 200, pubConfig());
         const body = await readBody(req);

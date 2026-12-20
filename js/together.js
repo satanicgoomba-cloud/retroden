@@ -11,7 +11,8 @@ const stored = (k) => { try { return JSON.parse(sessionStorage.getItem(k) || 'nu
 /** The room of the player you joined, while you're their guest (joining can mean loading another room). */
 export const joinedRoom = () => stored(JOIN)?.room;
 
-function deviceName() {
+export const COLORS = [['Auto', 0], ['Blue', 0x2a8fff], ['Orange', 0xff7a2a], ['Green', 0x35c46a], ['Pink', 0xff5aa8], ['Purple', 0x9a5cff], ['Yellow', 0xf2c230], ['Red', 0xe23b3b]];
+export function deviceName() {
   const u = navigator.userAgent, q = /Quest(?: Pro| \d\w*)?/.exec(u);
   return q ? q[0] : /OculusBrowser/.test(u) ? 'Quest' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows PC' : /Android/.test(u) ? 'Android' : 'Computer';
 }
@@ -24,8 +25,8 @@ function makeAvatar(scene, color, name) {
   for (const x of [-0.045, 0.045]) M.rbox(0.012, 0.045, 0.004, 0.003, tint, x, 0.005, -0.094, head);
   M.box(0.2, 0.025, 0.16, dark, 0, 0.01, 0.06, head);
   const hand = (side) => { const g = new THREE.Group(); M.rbox(0.034, 0.034, 0.1, 0.014, shell, 0, 0, 0.02, g); M.rbox(0.052, 0.018, 0.052, 0.008, dark, side * 0.004, 0.02, -0.035, g); M.rbox(0.014, 0.008, 0.014, 0.003, tint, side * 0.004, 0.032, -0.035, g); g.visible = false; return g; };
-  const hands = [hand(-1), hand(1)], gun = LG.makeLightGun(0x3a8fff); LG.poseGun(gun, true); gun.group.visible = false;
-  const tagTex = M.canvasTex(512, 128, (g, w, h) => { g.clearRect(0, 0, w, h); g.fillStyle = 'rgba(5,4,7,0.8)'; g.beginPath(); g.roundRect ? g.roundRect(6, 20, w - 12, 88, 30) : g.rect(6, 20, w - 12, 88); g.fill(); g.fillStyle = '#37c6ff'; g.font = '700 50px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(name, w / 2, 66, w - 50); }, 'tag-' + name);
+  const hands = [hand(-1), hand(1)], gun = LG.makeLightGun(color); LG.poseGun(gun, true); gun.group.visible = false;
+  const tagTex = M.canvasTex(512, 128, (g, w, h) => { g.clearRect(0, 0, w, h); g.fillStyle = 'rgba(5,4,7,0.8)'; g.beginPath(); g.roundRect ? g.roundRect(6, 20, w - 12, 88, 30) : g.rect(6, 20, w - 12, 88); g.fill(); g.fillStyle = '#' + new THREE.Color(color).lerp(new THREE.Color(0xffffff), 0.25).getHexString(); g.font = '700 50px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(name, w / 2, 66, w - 50); }, 'tag-' + color + name);
   const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: tagTex, transparent: true, depthWrite: false })); tag.scale.set(0.34, 0.085, 1);
   const dot = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 8), new THREE.MeshBasicMaterial({ color: 0x37a0ff, depthTest: false })); dot.renderOrder = 8; dot.visible = false;
   group.add(head, ...hands, gun.group, tag, dot); group.visible = false; scene.add(group);
@@ -55,7 +56,7 @@ const pack = (p, q) => [p.x, p.y, p.z].map((n) => +n.toFixed(3)).concat([q.x, q.
  * room: { scene, camera, id(), has(id), keys(), itemsNow() → [key, record or null (in its usual place) or undefined (leave it alone)],
  *         apply(records), held(), peerHold(key, pose), peerDrop(), hands() → { l, r, n (gun), g, d (aim dot) }, reload() }
  */
-export function createTogether({ helper, room, toast, onChange, onMessage, onBinary }) {
+export function createTogether({ helper, me: myself, room, toast, onChange, onMessage, onBinary }) {
   let ws = null, tries = 0, on = false, me = null, peer = null, guest = false, visited = false, away = false, inside = false, vr = false, wantJoin = null;
   let avatar = null, lastPose = 0, poseT = 0, syncT = 0, holding = null, askAll = false;
   const sent = new Map(); // item key → its record as both sides know it
@@ -68,13 +69,15 @@ export function createTogether({ helper, room, toast, onChange, onMessage, onBin
   function connect() {
     if (!on || ws) return;
     const s = ws = new WebSocket(helper.base.replace(/^http/, 'ws') + '/api/party'); s.binaryType = 'arraybuffer';
-    s.onopen = () => { tries = 0; tell({ t: 'hello', key, name: deviceName(), room: room.id(), vr, inside }); };
+    s.onopen = () => { tries = 0; tell({ t: 'hello', key, ...myself(), room: room.id(), vr, inside }); };
     s.onmessage = (e) => { if (ws !== s) return; if (typeof e.data !== 'string') return void (peer && onBinary(new Uint8Array(e.data))); let o; try { o = JSON.parse(e.data); } catch { return; } got(o); };
     s.onclose = () => { if (ws === s) ws = null; if (on) setTimeout(connect, Math.min(8000, 700 * 2 ** tries++)); };
   }
+  const look = (p) => p.name + p.color;
+  function dress() { avatar?.dispose(); avatar = peer ? makeAvatar(room.scene, COLORS[peer.color]?.[1] || (guest ? 0xff7a2a : 0x2a8fff), peer.name) : null; lastPose = 0; }
   function setPeer(p, isGuest) {
     const was = peer; peer = p; guest = !!p && isGuest; visited ||= guest; away = false; lastPose = 0;
-    if (was?.id !== p?.id) { avatar?.dispose(); avatar = p ? makeAvatar(room.scene, isGuest ? 0xff7a2a : 0x2a8fff, p.name) : null; }
+    if (was?.id !== p?.id) dress();
     if (!p) { sent.clear(); room.peerDrop(); store(JOIN, null); }
     onChange({ peer, guest, was });
   }
@@ -90,7 +93,8 @@ export function createTogether({ helper, room, toast, onChange, onMessage, onBin
         setPeer(o.peer, true); toast(`You joined ${o.peer.name}. Whoever starts a game is player 1.`, false, 6000); start();
         break;
       case 'joined': setPeer(o.peer, false); toast(`${o.peer.name} joined your room as a second player.`, false, 6000); start(); break;
-      case 'back': { const p = o.peer; peer = p; away = false; onChange({ peer, guest }); start(); break; }
+      case 'card': { const was = peer; peer = o.peer; if (was && look(was) !== look(peer)) dress(); onChange({ peer, guest, was }); break; }
+      case 'back': { const p = o.peer, was = peer; peer = p; if (was && look(was) !== look(p)) dress(); away = false; onChange({ peer, guest, back: true }); start(); break; }
       case 'away': away = true; break;
       case 'gone': { const g = guest; setPeer(null); toast(g ? `${o.name} left. You're on your own in this room now.` : `${o.name} left.`, false, 5000); break; }
       // ---- from the other player
@@ -138,6 +142,8 @@ export function createTogether({ helper, room, toast, onChange, onMessage, onBin
     start() { if (on) return; on = true; connect(); },
     /** You're in the room (others can join you), in VR or not. */
     enter(o) { if (o.inside !== undefined) inside = o.inside; if (o.vr !== undefined) vr = o.vr; tell({ t: 'me', inside, vr, room: room.id() }); },
+    /** Your name or colour changed. */
+    rename() { tell({ t: 'me', ...myself() }); },
     join(p) { if (!room.has(p.room)) return toast(`${p.name} is in a room this device doesn't have.`, true, 8000); if (p.room !== room.id()) { store(JOIN, { id: p.id, room: p.room }); return room.reload(); } wantJoin = p.id; if (me) tell({ t: 'join', to: p.id }); },
     leave() { tell({ t: 'leave' }); const g = guest; setPeer(null); return g; },
     list: () => helper.get('/api/party').then((r) => r.players.filter((p) => p.id !== me && !p.full)).catch(() => []),

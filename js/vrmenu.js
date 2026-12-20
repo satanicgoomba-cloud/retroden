@@ -109,7 +109,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   const kb = new Panel(1.0, 0.44, 1001); // keyboard for web pages on the TVs
   let kbOn = null, kbShift = false, kbSym = false, kbHover = new Set();
   let open_ = false, tab = 'games', status = '', sysFilter = '', chipOff = 0, refreshT = 0;
-  const scroll = { games: 0, live: 0, room: 0, web: 0, save: 0 };
+  const scroll = { games: 0, live: 0, room: 0, web: 0, save: 0, status: 0 };
   let hoverIds = new Set();
   const toasts = [];
 
@@ -142,9 +142,9 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
   };
 
   /* ---------------- drawing ---------------- */
-  const TABS = [['games', 'Games'], ['live', 'Live TV'], ['web', 'Web'], ['room', 'Room'], ['comfort', 'Comfort'], ['exit', 'Exit VR']];
-  const tabs = () => { const t = safe(() => data.game?.(), null) ? [['save', 'Save'], ...TABS.filter(([id]) => id !== 'web')] : TABS; if (!t.some(([id]) => id === tab)) tab = 'games'; return t; }; // while a game is on, its Save tab takes the Web tab's place
-  const LIST_ROWS = 5, ROW_H = 66;
+  const TABS = [['games', 'Games'], ['live', 'Live TV'], ['web', 'Web'], ['room', 'Room'], ['comfort', 'Options'], ['exit', 'Exit VR']];
+  const tabs = () => { const t = safe(() => data.game?.(), null) ? [['save', 'Save'], ...TABS.filter(([id]) => id !== 'web')] : TABS; if (tab !== 'status' && !t.some(([id]) => id === tab)) tab = 'games'; return t; }; // while a game is on, its Save tab takes the Web tab's place
+  const LIST_ROWS = 5, ROW_H = 66, totals = {};
 
   function frame(g, p) {
     rr(g, 2, 2, p.W - 4, p.H - 4, 22); g.fillStyle = C.bg; g.fill();
@@ -192,20 +192,23 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     if (changed) redraw();
   }
 
-  const GUNS = '*guns'; // not a system: every light gun game
+  const GUNS = '*guns', FAVS = '*favs', RECENT = '*recent'; // not systems
+  let query = '', kbMine = false;
   function gameList() {
     const all = safe(() => data.games() || [], []);
     const systems = [...new Set(all.map((c) => c.system))];
-    if (sysFilter && sysFilter !== GUNS && !systems.includes(sysFilter)) sysFilter = '';
+    if (sysFilter && sysFilter[0] !== '*' && !systems.includes(sysFilter)) sysFilter = '';
     const guns = all.filter((c) => data.isGunGame?.(c));
-    const list = sysFilter === GUNS ? guns : sysFilter ? all.filter((c) => c.system === sysFilter) : all;
+    let list = sysFilter === GUNS ? guns : sysFilter === FAVS ? all.filter((c) => data.isFav(c)) : sysFilter === RECENT ? safe(() => data.recent(), []) : sysFilter ? all.filter((c) => c.system === sysFilter) : all;
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length) list = list.filter((c) => { const n = (c.game?.name || '').toLowerCase(); return words.every((w) => n.includes(w)); });
     return { all, systems, list, guns };
   }
 
   function drawGames(g, p) {
     const { all, systems, list, guns } = gameList();
     // system chips (paged with ‹ ›)
-    const chips = [['', 'All'], ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
+    const chips = [['*find', query ? `“${query}”` : 'Search'], ['', 'All'], [RECENT, 'Recent'], [FAVS, '★'], ...(guns.length ? [[GUNS, 'Light gun']] : []), ...systems.map((s) => [s, safe(() => data.systemLabel(s), s) || s])];
     chipOff = Math.min(chipOff, Math.max(0, chips.length - 1));
     g.font = FONT(600, 28);
     const cy = 70, ch = 46, left = 16 + 46, right = p.W - 16 - 46;
@@ -214,7 +217,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       const [sys, label] = chips[i];
       const w = Math.min(260, g.measureText(label).width + 30);
       if (x + w > right && shown) break;
-      p.button('chip:' + sys, x, cy, Math.min(w, right - x), ch, label, () => { sysFilter = sys; scroll.games = 0; redraw(); }, { style: 'chip', selected: sysFilter === sys, size: 28 });
+      p.button('chip:' + sys, x, cy, Math.min(w, right - x), ch, label, () => { scroll.games = 0; if (sys === '*find') find(); else { sysFilter = sys; if (!sys) query = ''; redraw(); } }, { style: 'chip', selected: sys === '*find' ? !!query || kbMine : sysFilter === sys, size: 28 });
       x += w + 6; shown++;
     }
     const moreRight = chipOff + shown < chips.length;
@@ -227,7 +230,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     const first = Math.floor(scroll.games);
     if (!list.length) {
       g.fillStyle = C.mute; g.font = FONT(600, 28); g.textAlign = 'left'; g.textBaseline = 'top';
-      const msg = all.length ? 'No games for this system.' : (status || 'No games yet. Your library loads from the RetroDen helper.');
+      const msg = all.length ? (query ? `Nothing here called “${query}”.` : sysFilter === FAVS ? 'No favourites yet. The star next to a game adds it.' : sysFilter === RECENT ? 'Games you play show up here.' : 'No games for this system.') : (status || 'No games yet. Your library loads from the RetroDen helper.');
       wrapLines(g, msg, p.W - 64, 6).forEach((l, i) => g.fillText(l, 32, top + 16 + i * 36));
     }
     for (let i = 0; i < LIST_ROWS; i++) {
@@ -237,12 +240,13 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       rr(g, 16, y, rowW, ROW_H - 6, 12);
       const rowHov = hoverIds.has('take:' + cart.key) || hoverIds.has('play:' + cart.key);
       g.fillStyle = rowHov ? 'rgba(55,198,255,0.10)' : C.row; g.fill();
-      const btnW = 92, bx = p.W - 16 - 8 - btnW * 2 - 8;
+      const btnW = 84, bx = p.W - 16 - 8 - btnW * 2 - 8, fav = !!safe(() => data.isFav(cart));
+      p.button('fav:' + cart.key, bx - 58, y + 6, 50, ROW_H - 18, fav ? '★' : '☆', () => { safe(() => data.toggleFav(cart)); redraw(); }, { size: 32, selected: fav });
       g.textAlign = 'left'; g.textBaseline = 'top';
       g.fillStyle = C.text; g.font = FONT(700, 28);
-      g.fillText(fitText(g, cart.game?.name || cart.key, bx - 34), 28, y + 1);
+      g.fillText(fitText(g, cart.game?.name || cart.key, bx - 92), 28, y + 1);
       g.fillStyle = C.cyan; g.font = FONT(500, 26);
-      g.fillText(fitText(g, safe(() => data.systemLabel(cart.system), cart.system) || cart.system, bx - 34), 28, y + 31);
+      g.fillText(fitText(g, safe(() => data.systemLabel(cart.system), cart.system) || cart.system, bx - 92), 28, y + 31);
       p.button('take:' + cart.key, bx, y + 6, btnW, ROW_H - 18, 'Take', () => { close(); safe(() => data.takeGame(cart)); }, { size: 28 });
       p.button('play:' + cart.key, bx + btnW + 8, y + 6, btnW, ROW_H - 18, 'Play', () => { close(); safe(() => data.playGame(cart, sysFilter === GUNS)); }, { style: 'primary', size: 28 });
     }
@@ -250,9 +254,16 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     drawFooter(g, p, list.length > LIST_ROWS ? `${range} · right stick ↕ scrolls` : range ? `${range} · Take = into your hand` : '', { key: 'games', total: list.length, rows: LIST_ROWS });
   }
 
+  /** Typing for the menu itself: search, your name. */
+  function type(get, set) {
+    const put = (v) => { set(v); redraw(); };
+    keyboard({ key: (k) => { if (k === 'Enter') keyboard(null); else if (k === 'Backspace') put(get().slice(0, -1)); else if (k.length === 1) put((get() + k).slice(0, 24)); }, text: (t) => put((get() + t).slice(0, 24)), close: () => keyboard(null) }, true);
+  }
+  const find = () => { if (kbMine) return keyboard(null); query = ''; sysFilter = ''; type(() => query, (v) => { query = v; scroll.games = 0; }); redraw(); };
+
   /** Generic single-label list (Live TV, Room). items: [{ label, sub?, active?, fn }] */
   function drawList(g, p, key, items, emptyMsg, footer) {
-    const top = 70, rows = 6, rh = 64;
+    const top = 70, rows = 6, rh = 64; totals[key] = items.length;
     const max = Math.max(0, items.length - rows);
     scroll[key] = Math.min(scroll[key], max);
     const first = Math.floor(scroll[key]);
@@ -270,7 +281,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       if (it.active || hov) { g.strokeStyle = it.active ? C.amber : C.cyan; g.lineWidth = 3; g.stroke(); }
       g.textBaseline = 'middle'; g.textAlign = 'left';
       g.fillStyle = it.active ? C.amber : C.text; g.font = FONT(700, 30);
-      const rightW = it.sub ? 150 : 20;
+      g.font = FONT(600, 28); const rightW = it.sub ? Math.min(p.W * 0.5, g.measureText(it.sub).width + 12) : 20; g.font = FONT(700, 30);
       g.fillText(fitText(g, it.label, p.W - 64 - rightW), 32, y + (rh - 6) / 2 + 1);
       if (it.sub) { g.textAlign = 'right'; g.fillStyle = it.active ? C.amber : C.mute; g.font = FONT(600, 28); g.fillText(it.sub, p.W - 32, y + (rh - 6) / 2 + 1); }
     }
@@ -302,8 +313,20 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   function drawRoom(g, p) {
     const styles = safe(() => data.roomStyles() || [], []), players = safe(() => data.players?.() || [], []);
-    drawList(g, p, 'room', [...players.map((r) => ({ label: r.label, sub: r.sub, fn: () => { close(); safe(() => r.fn()); } })), ...styles.map((s) => ({ label: s.name, sub: s.active ? '✓ Active' : '', active: !!s.active, fn: () => { if (!s.active) safe(() => data.setRoomStyle(s.id)); } }))],
+    const rows = safe(() => data.roomRows?.() || [], []).map((r) => ({ label: r.label, sub: r.sub, fn: () => { if (r.type) return type(r.type.get, r.type.set); if (r.close) close(); safe(() => r.fn()); redraw(); } }));
+    drawList(g, p, 'room', [...players.map((r) => ({ label: r.label, sub: r.sub, fn: () => { close(); safe(() => r.fn()); } })), ...rows, { label: 'Status', sub: 'Show', fn: () => { tab = 'status'; redraw(); } }, ...styles.map((s) => ({ label: 'Room: ' + s.name, sub: s.active ? '✓ Active' : '', active: !!s.active, fn: () => { if (!s.active) safe(() => data.setRoomStyle(s.id)); } }))],
       'No room styles installed.', 'Changing the room reloads the page. Press "Back to VR" after it loads.');
+  }
+
+  function drawStatus(g, p) {
+    const rows = safe(() => data.status(), []);
+    let y = 78;
+    for (const r of rows) {
+      const lines = (g.font = FONT(600, 24), wrapLines(g, r.value, p.W - 210, 2)), h = 10 + lines.length * 29; if (y + h > 466) break;
+      g.textAlign = 'left'; g.textBaseline = 'top'; g.fillStyle = C.mute; g.font = FONT(600, 24); g.fillText(r.label, 20, y);
+      g.fillStyle = r.ok === false ? '#ff9a9a' : r.ok ? C.green : C.text; lines.forEach((l, i) => g.fillText(l, 186, y + i * 29)); y += h;
+    }
+    p.button('st:back', p.W - 150, 474, 134, 54, 'Back', () => { tab = 'room'; redraw(); }, { size: 28 });
   }
 
   function drawComfort(g, p) {
@@ -313,23 +336,33 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       ['Snap angle', 'vrSnapDeg', [[30, '30°'], [45, '45°'], [90, '90°']]],
       ['Move with', 'vrMoveDir', [['head', 'Head'], ['hand', 'Hand']]],
       ['Seated mode', 'vrSeated', [[false, 'Off'], [true, 'On']]],
+      ['Gun: aim up/down', 'gunPitch', 'step'],
+      ['Gun: aim left/right', 'gunYaw', 'step'],
+      ['Gun: aiming dot', 'gunDot', [[true, 'On'], [false, 'Off']]],
+      ['Gun: vibration', 'gunRumble', [[0, 'Off'], [0.5, 'Soft'], [1, 'Full']]],
     ];
-    const top = 76, rh = 92, bw = 104, gap = 8;
+    const top = 70, rh = 49, bw = 92, gap = 6, def = { vrSeated: false, gunDot: true, gunRumble: 1 };
     rows.forEach(([label, key, opts], r) => {
-      const y = top + r * rh;
-      rr(g, 16, y, p.W - 32, rh - 10, 12); g.fillStyle = C.row; g.fill();
-      g.fillStyle = C.text; g.font = FONT(700, 30); g.textAlign = 'left'; g.textBaseline = 'middle';
-      g.fillText(label, 32, y + (rh - 10) / 2 + 1);
-      const dim = key === 'vrSnapDeg' && s.vrTurn === 'smooth';
-      let x = p.W - 28 - opts.length * bw - (opts.length - 1) * gap;
+      const y = top + r * rh, dim = key === 'vrSnapDeg' && s.vrTurn === 'smooth';
+      rr(g, 16, y, p.W - 32, rh - 5, 10); g.fillStyle = C.row; g.fill();
+      g.fillStyle = C.text; g.font = FONT(700, 25); g.textAlign = 'left'; g.textBaseline = 'middle';
+      g.fillText(label, 30, y + (rh - 5) / 2 + 1);
+      const put = (v) => () => { safe(() => data.setComfort(key, v)); redraw(); };
+      if (opts === 'step') { // degrees; up and right are positive
+        const v = +s[key] || 0, x = p.W - 24 - 3 * bw - 2 * gap, to = (d) => Math.max(-15, Math.min(15, v + d)), [less, more] = key === 'gunPitch' ? ['▼', '▲'] : ['◀', '▶'];
+        p.button(`cf:${key}:-`, x, y + 3, bw, rh - 11, less, put(to(-0.5)), { size: 22 });
+        p.button(`cf:${key}:0`, x + bw + gap, y + 3, bw, rh - 11, `${v > 0 ? '+' : ''}${v}°`, put(0), { size: 24 });
+        p.button(`cf:${key}:+`, x + 2 * (bw + gap), y + 3, bw, rh - 11, more, put(to(0.5)), { size: 22 });
+        return;
+      }
+      let x = p.W - 24 - opts.length * bw - (opts.length - 1) * gap;
       for (const [val, txt] of opts) {
-        const cur = key === 'vrSeated' ? !!s[key] === val : key === 'vrSnapDeg' ? +s[key] === val : s[key] === val;
-        p.button(`cf:${key}:${val}`, x, y + 13, bw, rh - 36, txt, () => { safe(() => data.setComfort(key, val)); redraw(); }, { style: 'opt', selected: cur, size: 28 });
+        p.button(`cf:${key}:${val}`, x, y + 3, bw, rh - 11, txt, put(val), { style: 'opt', selected: (s[key] ?? def[key]) === val || +s[key] === val, size: txt.length > 5 ? 20 : 24 });
         x += bw + gap;
       }
-      if (dim) { rr(g, 16, y, p.W - 32, rh - 10, 12); g.fillStyle = 'rgba(5,4,7,0.55)'; g.fill(); }
+      if (dim) { rr(g, 16, y, p.W - 32, rh - 5, 10); g.fillStyle = 'rgba(5,4,7,0.55)'; g.fill(); }
     });
-    drawFooter(g, p, 'Seated mode lifts you ~0.5 m so you can play sitting down.');
+    drawFooter(g, p, 'Gun lands too low? Press ▲ until the dot sits where you point. The number sets it back to 0.');
   }
 
   function drawExit(g, p) {
@@ -348,6 +381,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     frame(g, p);
     drawTabs(g, p);
     if (tab === 'save') return drawSave(g, p);
+    if (tab === 'status') return drawStatus(g, p);
     if (tab === 'games') drawGames(g, p);
     else if (tab === 'live') drawLive(g, p);
     else if (tab === 'room') drawRoom(g, p);
@@ -413,7 +447,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     open_ = true; menu.mesh.visible = true; hoverIds = new Set(); refreshT = 0;
     menu.redraw(hoverIds);
   }
-  function close() { open_ = false; menu.mesh.visible = false; hideRays(); hoverIds = new Set(); }
+  function close() { if (kbMine) keyboard(null); open_ = false; menu.mesh.visible = false; hideRays(); hoverIds = new Set(); }
 
   /* ---------------- keyboard ---------------- */
   const ROWS = { abc: ['1234567890', 'qwertyuiop', "asdfghjkl'", 'zxcvbnm,.'], sym: ['1234567890', '!@#$%^&*()', '-_=+[]{};:', '"/\\|<>?~'] };
@@ -432,11 +466,12 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
     key('hide', 8.6, 4, 1.4, 'Hide', () => kbOn?.close(), { size: 20 });
   };
   /** Shows the keyboard in front of you, below eye level. on = { key(name), text(string), close() }, or null to hide it. */
-  function keyboard(on) {
+  function keyboard(on, mine = false) {
+    kbMine = !!on && mine; if (open_) redraw();
     kbOn = on; kbShift = kbSym = false; kbHover = new Set(); kb.mesh.visible = !!on;
     if (!on) { for (const st of rays.values()) if (st.hit?.panel === kb) { st.hit = null; st.line.visible = st.dot.visible = false; } return; }
     const { p, f } = head();
-    kb.mesh.position.copy(p).addScaledVector(f, 0.72); kb.mesh.position.y = p.y - 0.46;
+    kb.mesh.position.copy(p).addScaledVector(f, 0.72); kb.mesh.position.y = p.y - (mine ? 0.66 : 0.46); // (the menu stays readable above it)
     kb.mesh.lookAt(p); kb.mesh.updateMatrixWorld();
     kb.redraw(kbHover);
   }
@@ -473,7 +508,7 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
       const ax = c.gamepad?.axes;
       const sy = ax ? (ax.length >= 4 ? ax[3] : ax[1]) || 0 : 0;
       if (open_ && st.hit?.panel !== kb && (c.handedness === 'right' || st.hit) && Math.abs(sy) > 0.35 && scroll[tab] !== undefined) {
-        const total = tab === 'games' ? gameList().list.length : tab === 'live' ? safe(() => data.channels().length, 0) : tab === 'web' ? safe(() => { const w = data.web?.(); return w ? (w.controls || []).length + (w.bookmarks || []).length : 0; }, 0) : safe(() => data.roomStyles().length, 0);
+        const total = tab === 'games' ? gameList().list.length : tab === 'live' ? safe(() => data.channels().length, 0) : tab === 'web' ? safe(() => { const w = data.web?.(); return w ? (w.controls || []).length + (w.bookmarks || []).length : 0; }, 0) : totals[tab] || 0;
         const rows = tab === 'games' ? LIST_ROWS : 6;
         scrollBy(tab, Math.sign(sy) * (Math.abs(sy) - 0.3) * dt * 12, total, rows);
       }
@@ -515,6 +550,8 @@ export function createVRMenu({ THREE, renderer, scene, camera, data }) {
 
   return {
     open, close,
+    /** For the tests: press a button by name, or list them. */
+    press: (id) => { const b = [...(kbOn ? kb.buttons : []), ...menu.buttons].find((x) => x.id === id); b?.fn?.(); return !!b; }, ids: () => [...(kbOn ? kb.buttons : []), ...menu.buttons].map((b) => b.id),
     toggle(to) { if (open_) close(); else { if (to) tab = to; open(); } },
     isOpen: () => open_,
     update, handleSelect, toast, setStatus, dispose,

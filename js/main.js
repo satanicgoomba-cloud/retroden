@@ -6,7 +6,8 @@ import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './system
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
 import { StreamedGame } from './streamed.js';
 import { PeerGame, createSender } from './share.js';
-import { createTogether, joinedRoom } from './together.js';
+import { createTogether, joinedRoom, deviceName, COLORS } from './together.js';
+import { createVoice } from './voice.js';
 import { createGamepads } from './gamepads.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
@@ -47,8 +48,10 @@ const saveSettings = () => localStorage.setItem('retroden.settings', JSON.string
 
 // ============================================================ toasts / hint
 let toastHook = null; // VR mirrors toasts into the headset
+const problems = [];
 function toast(msg, err, ms = 3800) {
   toastHook?.(msg, err);
+  if (err) { problems.push({ msg: String(msg), at: Date.now() }); if (problems.length > 4) problems.shift(); } // for the Status page
   const d = document.createElement('div'); d.className = 'toast' + (err ? ' err' : ''); d.textContent = msg;
   $('#toasts').appendChild(d); setTimeout(() => d.remove(), ms);
 }
@@ -769,6 +772,7 @@ async function dialUp(modem) {
   const tv = tvUnder(modem);
   if (!tv) return toast('Put the modem on top of a TV first.', true);
   const why = webAvailable(); if (why) return toast(why, true, 8000);
+  if (tv.web?.guest) return toast('The other player already has that TV online.', true);
   if (tv.webModem && tv.webModem !== modem && tv.webModem.state !== 'idle') return toast('That TV is already online.', true);
   modem.state = 'dialing'; modem.tv = tv; tv.webModem = modem;
   if (tv.source !== SOURCE_WEB) tv._preWeb = tv.source;
@@ -801,6 +805,7 @@ async function hangUp(modem) {
   if (!tv) return;
   if (tv.webModem === modem) tv.webModem = null;
   if (sit?.tv === tv && sit.kind === 'browse') exitSit();
+  together.send({ t: 'hungup', key: tv.key });
   await webTV.offline(tv);
   if (tv.source === SOURCE_WEB) setTVSource(tv, tv._preWeb && tv._preWeb !== SOURCE_WEB ? tv._preWeb : SOURCE_AV, { force: true });
   showOSD(tv, 'NO CARRIER', 'Disconnected');
@@ -846,7 +851,7 @@ function renderWebBar() {
     bar.onclick = (e) => {
       const a = e.target.dataset?.a, t = sit?.tv; if (!a || !t?.web) return;
       if (a === 'home') webTV.nav(t, 'go', WEB_HOME);
-      else if (a === 'hangup') { if (t.webModem) hangUp(t.webModem); }
+      else if (a === 'hangup') hangUpTV(t);
       else if (a === 'stand') exitSit();
       else webTV.nav(t, a);
     };
@@ -942,6 +947,7 @@ async function powerConsole(con, on) {
   con.theirs = null; // (switching off a game the other player started switches it off for them too: js/together.js)
   if (on && !con.cart) { toast('No game inserted — put a cartridge or disc in first.'); return; }
   con.on = on;
+  if (on) noteGame(con);
   con.m.led.material.emissiveIntensity = on ? 3 : 0;
   if (on) {
     if (con.m.kind === 'console') {
@@ -970,7 +976,7 @@ async function powerConsole(con, on) {
       toast(`Starting ${title} on the Mac…`, false, 5000);
       const gun = cart.gun, opts = api === 'wii' ? {} : { api, gun: gun?.gun || null, reload: gun?.reload ? 8 : null,
         tip: gun ? `Trigger shoots${gun.reload ? ' · point off the screen to reload' : ''} · right stick click: coins and Start` : 'Right stick click: coins and Start' };
-      const emu = con.emu = new StreamedGame({ helper, file: g.file, ...opts, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
+      const emu = con.emu = new StreamedGame({ helper, file: g.file, ...opts, onNote: gameNote, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
     } else if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.mac) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the Mac helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
@@ -1323,8 +1329,10 @@ function takeFromTurntable() {
   if (turntable.needle) toggleNeedle();
   scene.add(r.group); hold(r);
 }
-function toggleNeedle() { turntable.needle = !turntable.needle; SP.activate(); }
-function toggleTurntable() { turntable.on = !turntable.on; SP.activate(); }
+// which Spotify account this is, as a number that doesn't give the name away
+const mySp = () => { const id = SP.spotifyState.user?.id; if (!id) return 0; let h = 7; for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h || 1; };
+function toggleNeedle() { turntable.mine = true; turntable.needle = !turntable.needle; SP.activate(); }
+function toggleTurntable() { turntable.mine = true; turntable.on = !turntable.on; SP.activate(); }
 async function updateTurntable(dt) {
   const t = turntable, p = t.parts;
   if (t.on) p.platter.rotation.y -= dt * (t.record?.rec.kind === 'single' ? 4.71 : 3.49);
@@ -1336,18 +1344,21 @@ async function updateTurntable(dt) {
   if (shouldPlay !== t.playing) {
     t.playing = shouldPlay;
     if (shouldPlay) {
+      if (together.paired && !t.mine && (!SP.isLoggedIn() || !t.theirSp || t.theirSp === mySp())) { t.silent = true; toast(`${together.peer?.name || 'The other player'} put a record on. It plays on their side: Spotify only plays in one place per account.`, false, 7000); return; }
+      t.silent = false;
       if (!SP.isLoggedIn()) { toast('Connect Spotify in the Records menu (Tab) to hear records.', true); return; }
       const fresh = t.lastRec !== t.record.rec.id; t.lastRec = t.record.rec.id;
       SP.playRecord(t.record.rec, fresh).catch((e) => toast('Spotify: ' + e.message, true, 6000));
-    } else SP.pause();
+    } else if (!t.silent) SP.pause();
   }
-  if (t.playing) { const d = t.group.getWorldPosition(_v1).distanceTo(camera.position); SP.setVolume(settings.vinylAudio === 'room' ? 1 : falloff(d, settings.vinylRadius)); }
+  if (t.playing && !t.silent) { const d = t.group.getWorldPosition(_v1).distanceTo(camera.position); SP.setVolume(settings.vinylAudio === 'room' ? 1 : falloff(d, settings.vinylRadius)); }
 }
 
 // ============================================================ holding / placing
 let held = null, heldRot = 0;
 function hold(item) {
   if (held && held !== item) { if (xr.on) xr.drop(held); else returnOrDrop(held); }
+  if (!item.byPeer) remember(item);
   const riders = item.kind === 'tv' ? modems.filter((md) => tvUnder(md) === item) : [];
   for (const md of riders) item.group.attach(md.group); // a modem on top goes along with its TV (attached before the TV tilts in your hands)
   held = item; item.held = true; heldRot = 0; together.touch(item.key);
@@ -1355,6 +1366,32 @@ function hold(item) {
   if (item.kind === 'plug' && item.console.plug) unplug(item.console, true);
   rebuildTargets();
 }
+// ---- undo: where things were before you picked them up
+const moves = [];
+function remember(item) {
+  const of = (it) => { const r = liveItem(it); if (r === undefined) return null; const { game, source, ep, name, on, needle, ...rest } = r || { key: it.key, kind: it.kind, home: 1 }; return rest; };
+  const recs = (item.kind === 'plug' ? [item.console] : item.kind === 'tv' ? [item, ...modems.filter((m) => tvUnder(m) === item)] : [item]).map(of).filter(Boolean);
+  if (recs.length) { moves.push({ recs, name: item.kind === 'plug' ? 'the AV plug' : item.kind === 'cart' ? item.game.name.replace(/\s*[([].*$/, '') : item.name || item.m?.name || item.rec?.name || 'it' }); if (moves.length > 20) moves.shift(); }
+}
+async function undo() {
+  for (;;) {
+    const m = moves[moves.length - 1]; if (!m) return toast('Nothing to undo.');
+    const its = m.recs.map((r) => items.find((i) => i.key === r.key));
+    if (its.some((i) => i?.byPeer)) return toast('The other player is holding that.', true);
+    if (its.some((i) => i?.kind === 'cart' && i.inConsole?.on)) return toast('Switch the game off first.', true);
+    moves.pop(); if (!its[0]) continue;
+    for (const i of its) if (i && i === held) { if (xr.on) xr.drop(held, true); held = null; i.held = false; }
+    if (its.every((i, k) => i && !i.held && same(i, m.recs[k]))) continue; // it never really moved
+    await applyLive(m.recs); markDirty(); return toast(`Put ${m.name} back.`, false, 2500);
+  }
+}
+function same(it, r) { const now = liveItem(it); if (!now) return !!r.home; return !r.home && ['in', 'tt', 'scale', 'cart'].every((k) => (now[k] ?? null) === (r[k] ?? null)) && JSON.stringify(now.plug ?? null) === JSON.stringify(r.plug ?? null) && (!r.pos || (!!now.pos && Math.hypot(...r.pos.map((v, i) => v - now.pos[i])) < 0.01 && Math.abs(r.rotY - now.rotY) < 0.02)); }
+// ---- the room's lights: normal, low, or only what the TVs give off
+const LIGHTS = [['Normal', 1], ['Low', 0.3], ['Dark', 0.06]];
+let lightLevel = 0;
+function applyLights() { const f = LIGHTS[lightLevel][1]; scene.traverse((o) => { if (o.isLight && !o.userData.tvGlow) { o.userData.full ??= o.intensity; o.intensity = o.userData.full * f; } }); shadowUntil = performance.now() + 1200; }
+function setLights(n, quiet) { n = LIGHTS[n] ? n : 0; if (n === lightLevel) return; lightLevel = n; applyLights(); if (!quiet) { together.send({ t: 'lights', n }); toast('Lights: ' + LIGHTS[n][0].toLowerCase(), false, 1500); } }
+const cycleLights = () => setLights((lightLevel + 1) % LIGHTS.length);
 function poseHeld(item) {
   camera.add(item.group);
   const cab = item.kind === 'console' && item.m.kind === 'cabinet', hh = item.kind === 'console' && item.m.kind === 'handheld';
@@ -1675,6 +1712,8 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyQ' && A.q?.[1]) A.q[1]();
   if (e.code === 'KeyR' && held) heldRot += Math.PI / 4;
   if (e.code === 'KeyC') crouch = !crouch;
+  if (e.code === 'KeyL' && !e.repeat) cycleLights();
+  if (e.code === 'KeyZ' && !e.repeat) undo();
   if (target?.item?.kind === 'tv' && !held) {
     if (e.code === 'BracketRight') cycleChannel(target.item, 1);
     if (e.code === 'BracketLeft') cycleChannel(target.item, -1);
@@ -1692,8 +1731,8 @@ renderer.domElement.addEventListener('mousedown', (e) => {
   if (A.click?.[1]) A.click[1]();
 });
 controls.addEventListener('unlock', () => { if (!sit && $('#menu').hidden) showStart(true); });
-controls.addEventListener('lock', () => { $('#start').hidden = true; userInteracted = true; together.enter({ inside: true }); });
-function showStart(v) { $('#start').hidden = !v; if (v) { renderQuick(); $('#enter').textContent = 'Resume'; } }
+controls.addEventListener('lock', () => { $('#start').hidden = true; userInteracted = true; together.enter({ inside: true }); doContinue(); });
+function showStart(v) { $('#start').hidden = !v; if (v) { renderContinue(); renderQuick(); $('#enter').textContent = 'Resume'; } }
 $('#enter').addEventListener('click', () => { userInteracted = true; controls.lock(); });
 
 // ============================================================ movement
@@ -1950,20 +1989,50 @@ function renderMenu() {
   if (tab === 'settings') renderSettings();
 }
 
+// ---- recently played, favourites, and the game to carry on with. Kept on this device.
+const kept = (k, d) => { try { return JSON.parse(localStorage.getItem('retroden.' + k)) ?? d; } catch { return d; } }, keep = (k, v) => localStorage.setItem('retroden.' + k, JSON.stringify(v));
+let recent = kept('recent', []), favs = new Set(kept('favs', [])), lastGame = kept('last', null);
+function noteGame(con) {
+  const c = con.cart; recent = [c.key, ...recent.filter((k) => k !== c.key)].slice(0, 30); keep('recent', recent);
+  lastGame = { key: c.key, con: con.key, gun: !!con.wantGun, room: roomId() }; keep('last', lastGame);
+}
+const recentGames = () => recent.map((k) => games.find((g) => g.key === k)).filter(Boolean);
+const isFav = (c) => favs.has(c.key);
+function toggleFav(c) { favs.has(c.key) ? favs.delete(c.key) : favs.add(c.key); keep('favs', [...favs]); }
+let carryOn = null; // what Continue still has to do once you're in the room
+async function renderContinue() {
+  const el = $('#continue'), cart = lastGame && games.find((g) => g.key === lastGame.key); if (!el) return;
+  el.hidden = !cart || playing_(cart); if (el.hidden) return;
+  const name = cart.game.name.replace(/\s*[([].*$/, '');
+  let saved = false; try { saved = !!(await (await caches.open('retroden-saves-v1')).match('https://retroden.invalid/state/' + encodeURIComponent(`${cart.system}-${cart.game.name}`))); } catch {}
+  el.innerHTML = `<button data-c="0">Continue ${esc(name)}</button>${saved ? ' <button data-c="1">…from your saved state</button>' : ''}`;
+  el.querySelectorAll('button').forEach((b) => { b.onclick = () => { carryOn = { state: b.dataset.c === '1', at: Date.now() }; userInteracted = true; const vr = $('#enter-vr'); if (vr && !vr.hidden) vr.click(); else controls.lock(); }; });
+}
+const playing_ = (cart) => !!cart.inConsole?.on;
+async function doContinue() {
+  const c = carryOn; carryOn = null; if (!c || Date.now() - c.at > 30000) return;
+  const cart = games.find((g) => g.key === lastGame?.key); if (!cart) return;
+  const con = lastGame.room === roomId() && items.find((i) => i.key === lastGame.con && consoleAccepts(i.system, cart.system));
+  await quickPlay(cart, lastGame.gun, con || null);
+  if (!c.state) return;
+  for (let i = 0; i < 80; i++) { const e = cart.inConsole?.emu; if (e?.canvas) { setTimeout(() => e.loadState(), 1500); return; } await new Promise((r) => setTimeout(r, 250)); }
+}
+
 function renderLibrary() {
   const sel = $('#lib-system');
   const sysIds = [...new Set(games.map((g) => g.system))];
-  if (sel.options.length !== sysIds.length + 2) sel.innerHTML = '<option value="">All systems</option><option value="gun">Light gun games</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
+  if (sel.options.length !== sysIds.length + 4) sel.innerHTML = '<option value="">All systems</option><option value="recent">Recently played</option><option value="favs">★ Favourites</option><option value="gun">Light gun games</option>' + sysIds.map((s) => `<option value="${s}">${esc(SYSTEMS[s].label)}</option>`).join('');
   const q = $('#lib-search').value.toLowerCase(), sv = sel.value;
-  const list = games.filter((g) => (!sv || (sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
+  const list = (sv === 'recent' ? recentGames() : games).filter((g) => (!sv || sv === 'recent' || (sv === 'favs' ? isFav(g) : sv === 'gun' ? g.gun : g.system === sv)) && g.game.name.toLowerCase().includes(q)).slice(0, 300);
   const offBtn = (g) => {
     const f = g.game.file; if (!f || SYSTEMS[g.system].nativeOnly) return '';
     if (downloading.has(f)) return `<span class="tag" data-prog="${esc(f)}">${Math.round(downloading.get(f) * 100)}%</span>`;
     return offline.has(f) ? `<button data-unoff="${esc(g.key)}" title="Stored in this browser. Click to remove.">✓ Offline</button>` : `<button data-off="${esc(g.key)}" title="Download into this browser so it loads instantly">Save offline</button>`;
   };
-  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
+  $('#lib-list').innerHTML = list.length ? list.map((g) => `<div class="item"><div class="grow"><div class="name">${esc(g.game.name)}</div><div class="meta">${esc(g.game.file || 'dropped file')}${SYSTEMS[g.system].nativeOnly ? ' · runs in native Dolphin/RetroArch' : ''}</div></div><span class="tag">${esc(SYSTEMS[g.system].label)}</span>${offBtn(g)}<button data-fav="${esc(g.key)}" title="Favourite">${isFav(g) ? '★' : '☆'}</button><button data-hold="${esc(g.key)}">Hold</button><button class="pri" data-play="${esc(g.key)}">Play</button></div>`).join('')
     : `<p class="meta">${helper.ok ? 'No games found. Put ROMs in your Drive folder: <b>' + esc(helper.status?.config.gamesDir) + '</b>/&lt;System&gt;/' : 'Start the helper to load your Drive library, or drag ROM files onto this window.'}</p>`;
   $('#lib-list').querySelectorAll('[data-hold]').forEach((b) => b.onclick = () => { const c = games.find((x) => x.key === b.dataset.hold); if (c.inConsole) ejectCart(c.inConsole, false); c.group.visible = true; loadLabel(c); hold(c); toggleMenu(false); });
+  $('#lib-list').querySelectorAll('[data-fav]').forEach((b) => b.onclick = () => { toggleFav(games.find((x) => x.key === b.dataset.fav)); renderLibrary(); });
   $('#lib-list').querySelectorAll('[data-play]').forEach((b) => b.onclick = () => quickPlay(games.find((x) => x.key === b.dataset.play), sv === 'gun'));
   $('#lib-list').querySelectorAll('[data-off]').forEach((b) => b.onclick = () => saveOffline(games.find((x) => x.key === b.dataset.off).game));
   $('#lib-list').querySelectorAll('[data-unoff]').forEach((b) => b.onclick = async () => { await removeOffline(games.find((x) => x.key === b.dataset.unoff).game); renderLibrary(); });
@@ -1971,10 +2040,10 @@ function renderLibrary() {
 }
 $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibrary;
 
-async function quickPlay(cart, wantGun = false) {
+async function quickPlay(cart, wantGun = false, where = null) {
   const ok = (i) => i.kind === 'console' && consoleAccepts(i.system, cart.system);
   const big = cart.gun || seated; // arcade: gun games, and anything you play from the couch, go on a TV; the rest on the cabinet
-  let con = items.find((i) => ok(i) && (i.m.kind === 'cabinet' ? !big : i.plug || i.m.kind !== 'console')) || items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
+  let con = where || items.find((i) => ok(i) && (i.m.kind === 'cabinet' ? !big : i.plug || i.m.kind !== 'console')) || items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
   if (!con) {
     con = createConsole(cart.system);
     const p = camera.position.clone().add(new THREE.Vector3(0, 0, -0.8).applyQuaternion(camera.quaternion)); p.y = groundAt(p);
@@ -1984,7 +2053,7 @@ async function quickPlay(cart, wantGun = false) {
   if (held === cart) held = null;
   cart.group.visible = true; loadLabel(cart);
   if (con.cart !== cart || (wantGun && con.emu && !con.emu.gun && cart.gun)) { if (con.on) await powerConsole(con, false); if (con.cart !== cart) insertCart(con, cart); }
-  con.wantGun = wantGun;
+  con.wantGun = wantGun; if (con.on) noteGame(con);
   if (con.m.kind === 'console') plugAnywhere(con, true);
   $('#menu').hidden = true;
   const go = () => {
@@ -2087,10 +2156,16 @@ function quickSettingsHTML() {
     <label>TV sound${sel('q-tvaudio', settings.tvAudio, [['spatial', '3D (distance + left/right)'], ['proximity', 'Proximity (distance only)'], ['room', 'Whole room']])}</label>
     <label>Vinyl sound${sel('q-vinyl', settings.vinylAudio, [['proximity', 'Proximity'], ['room', 'Whole room']])}</label>
     <label>Sound radius <span id="q-rad-v">${settings.vinylRadius} m</span><input id="q-rad" type="range" min="2" max="14" step="0.5" value="${settings.vinylRadius}"></label>
-  </div>`;
+    <label>Your name<input id="q-name" maxlength="24" placeholder="${esc(deviceName())}" value="${esc(settings.playerName || '')}"></label>
+    <label>Your colour${sel('q-color', settings.playerColor || 0, COLORS.map(([n], i) => [i, n]))}</label>
+  </div>
+  <p><button id="q-mic"></button></p>`;
 }
 function bindQuickSettings(root) {
   const q = (id) => root.querySelector('#' + id);
+  q('q-name').onchange = (e) => { settings.playerName = e.target.value.trim().slice(0, 24); saveSettings(); together.rename(); };
+  q('q-color').onchange = (e) => { settings.playerColor = +e.target.value; saveSettings(); together.rename(); };
+  q('q-mic').onclick = () => setVoice(!voice.on); renderMe();
   q('q-filter').onchange = (e) => { settings.tvFilter = e.target.value; saveSettings(); tvs.forEach(applyTVFilter); };
   q('q-tvaudio').onchange = (e) => { settings.tvAudio = e.target.value; saveSettings(); };
   q('q-vinyl').onchange = (e) => { settings.vinylAudio = e.target.value; saveSettings(); };
@@ -2344,10 +2419,11 @@ function liveItem(it) {
   }
   if (it.kind === 'plug' && it.console.plug) return undefined;
   if (it.kind === 'record') { o.rec = it.rec; if (it.onTurntable) return { ...o, tt: 1 }; }
+  if (it.kind === 'turntable') Object.assign(o, { on: it.on, needle: it.needle, ...(it.mine && { sp: mySp() }) });
   if (it.kind === 'sleeve') { o.rec = { ...it.rec, _started: undefined }; o.hasRecord = !!it.hasRecord; }
   if (g.parent !== scene) return undefined;
   o.pos = g.position.toArray().map((n) => +n.toFixed(4)); o.rotY = +g.rotation.y.toFixed(4);
-  if (it.kind === 'tv') { const s = it.source; Object.assign(o, { model: it.model, scale: +(it.scale || 1).toFixed(3), filter: it.filter, source: s === 'av' ? 'av:0' : s === SOURCE_WEB || s === SOURCE_CAPTURE ? SOURCE_OFF : s, name: s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null }); if (s.startsWith('show:')) o.ep = it.epIdx ?? null; }
+  if (it.kind === 'tv') { const s = it.source; Object.assign(o, { model: it.model, scale: +(it.scale || 1).toFixed(3), filter: it.filter, source: s === 'av' ? 'av:0' : s === SOURCE_CAPTURE ? SOURCE_OFF : s, name: s.startsWith('ch:') ? channels[+s.slice(3)]?.name : s.startsWith('show:') ? shows[+s.slice(5)]?.name : null }); if (s.startsWith('show:')) o.ep = it.epIdx ?? null; }
   if (it.kind === 'console') { o.system = it.system; o.cart = it.cart?.key || null; o.plug = it.plug ? { tv: it.plug.tv.key, input: it.plug.input } : null; o.game = it.theirs || ourGame(it); }
   return o;
 }
@@ -2355,17 +2431,26 @@ const liveItems = () => items.map((it) => [it.key, liveItem(it)]);
 function ourGame(con) { // how the other player gets the game running on this console, or null when it's off
   const e = con.emu; if (!con.on) return null;
   if (con.glitch) return { kind: 'glitch' };
-  if (e instanceof StreamedGame) return e.id ? { kind: 'mac', api: e.api, id: e.id, gun: e.gun || null, reload: e.reload, tip: e.tip } : { kind: 'wait' };
-  return e?.canvas ? { kind: 'peer', no: sender.number(e), gun: e.gun || null, tip: e.tip } : { kind: 'wait' };
+  const sw = e?.swapped ? { swap: 1 } : {};
+  if (e instanceof StreamedGame) return e.id ? { kind: 'mac', api: e.api, id: e.id, gun: e.gun || null, reload: e.reload, tip: e.tip, ...sw } : { kind: 'wait' };
+  return e?.canvas ? { kind: 'peer', no: sender.number(e), gun: e.gun || null, tip: e.tip, ...sw } : { kind: 'wait' };
 }
 function theirGame(con, game) { // the other player switched this console on
-  const was = con.theirs; if (JSON.stringify(was) === JSON.stringify(game)) return;
+  const was = con.theirs, plain = (g) => JSON.stringify({ ...g, swap: undefined });
+  if (was && plain(was) === plain(game)) { if (!!was.swap !== !!game.swap) { con.emu?.setSwap?.(!!game.swap); tellPlayer(game.swap ? 1 : 2); } con.theirs = game; return; }
   con.theirs = game; con.on = true; con.m.led.material.emissiveIntensity = 3; con.glitch = game.kind === 'glitch' ? glitchTexture() : null;
   con.emu?.destroy(); con.emu = null; const tip = { tip: game.tip || null };
-  if (game.kind === 'mac') { const emu = con.emu = new StreamedGame({ helper, file: null, watch: game.id, api: game.api, gun: game.gun, reload: game.reload, ...tip, onEnd: () => { if (con.emu === emu) { con.emu = null; emu.destroy(); } } }); }
+  if (game.kind === 'mac') { const emu = con.emu = new StreamedGame({ helper, file: null, watch: game.id, api: game.api, onNote: gameNote, gun: game.gun, reload: game.reload, ...tip, onEnd: () => { if (con.emu === emu) { con.emu = null; emu.destroy(); } } }); }
   else if (game.kind === 'peer') con.emu = new PeerGame({ no: game.no, send: (o) => together.send(o), gun: game.gun, ...tip });
+  con.emu?.setSwap?.(!!game.swap);
   if (sit?.console === con && con.emu) { con.emu.setGamepad(true); con.emu.setActive(true); }
 }
+const tellPlayer = (n) => toast(`You're player ${n} now.`, false, 3000);
+function swapPlayers(con) {
+  if (con.theirs) return together.send({ t: 'swap', key: con.key }); // whoever runs the game trades the controllers
+  const e = con.emu; if (!e?.setSwap) return; e.setSwap(!e.swapped); tellPlayer(e.swapped ? 2 : 1);
+}
+function gameNote(t) { toast(t, false, 2500); }
 const ORDER = ['tv', 'console', 'sleeve', 'turntable', 'record', 'cart'];
 async function applyLive(list) {
   const rank = (o) => { const i = ORDER.indexOf(o.kind); return i < 0 ? 9 : i; };
@@ -2394,6 +2479,7 @@ async function applyLive(list) {
       it.group.updateMatrixWorld(true);
     }
     if (it.kind === 'pad') it.placed = true;
+    if (it.kind === 'turntable' && o.on !== undefined && (it.on !== o.on || it.needle !== o.needle)) { it.on = o.on; it.needle = o.needle; it.mine = false; it.theirSp = o.sp || 0; }
     if (it.kind === 'console') {
       const tv = o.plug && tvs.find((t) => t.key === o.plug.tv);
       if (tv && (it.plug?.tv !== tv || it.plug.input !== o.plug.input)) plugIn(it, tv, o.plug.input);
@@ -2412,9 +2498,20 @@ async function applyLive(list) {
     else if (it.on && !it.theirs && !together.guest) together.touch(it.key); // both of you switched it on: the host's game counts
     else { if (it.on && !it.theirs) await powerConsole(it, false); theirGame(it, g); }
   }
-  for (const tv of tvs) if (tv._src) { const [s, ep] = tv._src; delete tv._src; if (s && s !== (tv.source === 'av' ? 'av:0' : tv.source) && tv.source !== SOURCE_WEB) setTVSource(tv, s, { episode: ep ?? undefined }); else if (ep != null && tv.epIdx !== ep && s?.startsWith('show:')) playShow(tv, +s.slice(5), ep); }
+  for (const tv of tvs) if (tv._src) { const [s, ep] = tv._src; delete tv._src; if (s === SOURCE_WEB && !tv.web) joinWeb(tv); else if (s && s !== (tv.source === 'av' ? 'av:0' : tv.source)) setTVSource(tv, s, { episode: ep ?? undefined }); else if (ep != null && tv.epIdx !== ep && s?.startsWith('show:')) playShow(tv, +s.slice(5), ep); }
   rebuildTargets(); markDirty();
 }
+async function joinWeb(tv) { // the other player has this TV online: the same page, on your TV too
+  if (tv._joining || !helper.status?.features?.includes('states')) return; tv._joining = true; // (an older helper knows one viewer per TV)
+  try { if (tv.source !== SOURCE_WEB) tv._preWeb = tv.source; await webTV.join(tv); setTVSource(tv, SOURCE_WEB, { force: true }); }
+  catch (e) { toast('Could not show the other player’s web page: ' + e.message, true, 7000); }
+  tv._joining = false;
+}
+async function leaveWeb(tv) { // it was theirs, and it's gone
+  if (!tv.web?.guest) return; if (sit?.tv === tv && sit.kind === 'browse') exitSit();
+  await webTV.offline(tv); if (tv.source === SOURCE_WEB) setTVSource(tv, tv._preWeb && tv._preWeb !== SOURCE_WEB ? tv._preWeb : SOURCE_AV, { force: true });
+}
+const hangUpTV = (tv) => { if (tv.webModem) hangUp(tv.webModem); else if (tv.web?.guest) together.send({ t: 'hangup', key: tv.key }); };
 async function makeItem(o) { // something this room doesn't have yet
   if (o.kind === 'tv') return createTV(o.model, o.key);
   if (o.kind === 'console') { const c = createConsole(o.system, o.key); c.group.position.fromArray(o.pos || [0, 0, 0]); c.group.updateMatrixWorld(true); if (c.plugItem) { dropPlug(c); homePads(c, true); } return c; }
@@ -2438,11 +2535,16 @@ function peerDrop() { // where it ends up comes with the next records; this only
   const it = peerItem; peerItem = null; if (!it?.byPeer) return;
   setTimeout(() => { if (!it.byPeer || peerItem === it) return; it.byPeer = it.held = false; if (it.kind === 'cart') returnHome(it); else { const p = it.group.position; p.y = groundAt(p); it.group.rotation.set(0, it.group.rotation.y, 0); rebuildTargets(); } }, 3000);
 }
+const myself = () => ({ name: (settings.playerName || '').trim() || deviceName(), color: settings.playerColor || 0 });
+const voice = createVoice({ send: (o) => together.send(o), audio: ensureAudio, toast, onChange: () => renderMe() });
+async function setVoice(on) { const ok = await voice.set(on); if (ok) { settings.voice = !!on; saveSettings(); if (xr.on || !$('#start').hidden) toast(on ? 'Microphone on.' : 'Microphone off.', false, 1800); } renderMe(); }
 const together = createTogether({
-  helper, toast,
+  helper, toast, me: myself,
   room: { scene, camera, id: () => roomId(), has: (id) => !id || HW.PKG.rooms.some((r) => r.id === id), keys: () => items.map((i) => i.key), itemsNow: liveItems, apply: applyLive, held: () => held, peerHold, peerDrop,
     hands: () => (xr.on ? xr.handPoses(together.pack) : {}), reload: () => { if (xr.on || xrWasOn()) xr.markReenter(); location.reload(); } },
-  onChange: ({ peer, was }) => {
+  onChange: ({ peer, guest, was, back }) => {
+    if ((peer && !was) || back) { voice.peer(peer, !guest); if (!guest) setTimeout(() => together.send({ t: 'lights', n: lightLevel }), 500); }
+    if (was && !peer) { voice.peer(null); for (const tv of tvs) leaveWeb(tv); }
     if (was && !peer) for (const c of items) if (c.kind === 'console' && c.theirs) powerConsole(c, false); // their games go with them
     if (peer && !was) for (const c of items) if (c.kind === 'console' && c.emu instanceof EmuInstance && c.emu.gun) toast(`Start ${c.cart.game.name} again to play it with two guns.`, false, 7000);
     renderPlayers();
@@ -2450,6 +2552,11 @@ const together = createTogether({
   onMessage: (o) => {
     if (o.t === 'in') sender.input(o.no, o.ev, (emu) => gunCon?.emu === emu || !!pads.aimOf(emu));
     else if (o.t === 'cmd') sender.command(o.no, o.what);
+    else if (o.t === 'rtc') voice.signal(o);
+    else if (o.t === 'lights') setLights(+o.n || 0, true);
+    else if (o.t === 'swap') { const c = items.find((i) => i.key === o.key); if (c?.kind === 'console' && !c.theirs) swapPlayers(c); }
+    else if (o.t === 'hangup') { const tv = tvs.find((t) => t.key === o.key); if (tv?.webModem) hangUp(tv.webModem); }
+    else if (o.t === 'hungup') { const tv = tvs.find((t) => t.key === o.key); if (tv) leaveWeb(tv); }
   },
   onBinary: (b) => { for (const c of items) if (c.emu instanceof PeerGame && c.emu.no === b[1]) return c.emu.feed(b[0], b); },
 });
@@ -2458,7 +2565,7 @@ const sender = createSender({ send: (b) => together.sendBinary(b), fps: () => (/
 // two light guns need the Mac: the browser's arcade emulator has one pointer
 const twoGuns = (cart) => !!cart.gun && together.paired && helper.mac && !!cart.game.file && cart.game.ext !== '7z' && (helper.status?.features || []).includes('party');
 function updateTogether(dt, now) {
-  together.update(dt, now);
+  together.update(dt, now); voice.update(camera, together.head);
   if (peerItem?.byPeer) { const k = 1 - Math.exp(-dt * 16); peerItem.group.position.lerp(peerAt.p, k); peerItem.group.quaternion.slerp(peerAt.q, k); }
   sender.update(now, !!together.peer);
 }
@@ -2480,14 +2587,48 @@ function renderPlayers() {
   if (el._last === html) return; el._last = html; el.innerHTML = html; el.hidden = !rows.length;
   el.querySelectorAll('button').forEach((b) => { b.onclick = () => playerRows()[+b.dataset.i]?.fn(); });
 }
+function renderMe() { for (const b of document.querySelectorAll('#q-mic')) b.textContent = voice.on ? '🎙 Microphone is on (voice chat with the other player)' : '🎙 Microphone: turn on voice chat'; }
+// ---- the headset's Room tab, above the rooms
+function roomRows() {
+  return [
+    { label: 'Undo the last move', sub: moves.length ? moves[moves.length - 1].name.slice(0, 16) : '', fn: () => undo(), close: true },
+    { label: 'Lights', sub: LIGHTS[lightLevel][0], fn: cycleLights },
+    { label: 'Microphone', sub: voice.on ? (voice.state === 'connected' ? 'On · connected' : 'On') : 'Off', fn: () => setVoice(!voice.on) },
+    { label: 'Your name', sub: myself().name, type: { get: () => settings.playerName || '', set: (v) => { settings.playerName = v; saveSettings(); clearTimeout(roomRows.t); roomRows.t = setTimeout(() => together.rename(), 700); } } },
+    { label: 'Your colour', sub: COLORS[settings.playerColor || 0][0], fn: () => { settings.playerColor = ((settings.playerColor || 0) + 1) % COLORS.length; saveSettings(); together.rename(); } },
+  ];
+}
+// ---- the Status page: is everything there, and if not, what's missing
+const NEED_HELPER = '1.11.0';
+const older = (a, b) => { const x = String(a).split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== y[i]) return (x[i] || 0) < y[i]; return false; };
+const mac = { ok: null, ms: 0, at: 0, st: null };
+async function pingMac() {
+  if (Date.now() - mac.at < 4000) return; mac.at = Date.now(); const t = performance.now();
+  try { mac.st = await Promise.race([helper.get('/api/status'), new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 3500))]); mac.ok = mac.st.app === 'retroden-helper'; mac.ms = Math.round(performance.now() - t); } catch { mac.ok = false; }
+}
+function statusRows() {
+  if (!helper.drive) pingMac();
+  const s = mac.st || (helper.drive ? null : helper.status), c = s?.checks, miss = c ? [[c.dolphin, 'Dolphin'], [c.ffmpeg, 'ffmpeg'], [c.arcade, 'the FBNeo core'], [c.chrome, 'Chrome']].filter(([ok]) => !ok).map(([, n]) => n) : null;
+  const p = together.peer, last = problems[problems.length - 1];
+  return [
+    helper.drive ? { label: 'Library', value: 'From Google Drive (no Mac)' } : { label: 'Mac', ok: mac.ok ?? helper.ok, value: mac.ok === false || !helper.ok ? 'Not answering. Is it on, awake and on the same Wi-Fi?' : `Connected${mac.ms ? ` · ${mac.ms} ms` : ''}` },
+    ...(s?.version ? [{ label: 'Helper', ok: !older(s.version, NEED_HELPER), value: older(s.version, NEED_HELPER) ? `${s.version}: updates itself to ${NEED_HELPER} within 30 minutes while nobody plays` : s.version }] : []),
+    ...(miss ? [{ label: 'Mac games', ok: !miss.length, value: miss.length ? 'Missing on the Mac: ' + miss.join(', ') : 'Wii, arcade and web TVs are ready' }] : []),
+    { label: 'Games', ok: games.length > 0, value: `${games.length} in the library, ${offline.size} stored here` },
+    { label: 'Player 2', value: p ? `${p.name} is here` : together.paired ? 'Reconnecting…' : 'Nobody has joined' },
+    { label: 'Voice chat', value: !voice.on ? 'Your microphone is off' : voice.state === 'connected' ? 'Connected' : p ? 'Connecting…' : 'On, waiting for a second player' },
+    { label: 'Last problem', ok: last ? false : undefined, value: last ? `${new Date(last.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${last.msg}` : 'None' },
+  ];
+}
 // ---- the headset's Save menu, for the game you're playing (or the nearest one that's on)
 function gameMenu() {
   let con = playingWith() || (sit?.kind === 'play' ? sit.console : null);
   if (!con) { let bd = 5; for (const tv of tvs) { const c = onConsole(tv), d = tv.group.position.distanceTo(camera.position); if (c?.emu && d < bd) { bd = d; con = c; } } }
   const emu = con?.emu; if (!emu) return null;
   const name = con.cart?.game.name || con.m.name, mac = emu instanceof StreamedGame && !emu.peer;
-  return { name, note: mac ? (emu.api === 'arcade' ? 'No save states here yet.' : 'It saves inside the game.') : 'One saved state per game.',
-    rows: [...(mac ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(mac && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
+  const states = !mac || emu.keeps, two = together.peer || pads.list().length > 1;
+  return { name, note: states ? 'One saved state per game.' : 'Save states need a newer helper.',
+    rows: [...(two && emu.setSwap ? [{ label: 'Swap players 1 and 2', sub: 'Swap', fn: () => swapPlayers(con) }] : []), ...(!states ? [] : [{ label: 'Save state', sub: 'Save', fn: () => emu.saveState() }, { label: 'Load state', sub: 'Load', fn: () => emu.loadState() }]), ...(!states && emu.api !== 'arcade' ? [] : [{ label: 'Reset the game', sub: 'Reset', fn: () => emu.reset() }])] };
 }
 
 // ============================================================ VR (WebXR)
@@ -2497,7 +2638,7 @@ const xr = setupXR({
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     isParked: (it) => shelf.isParked(it),
     pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, getSeat: () => seated, standUp, playingWith, setTVScale,
-    aimGun, releaseGun, peerHead: () => together.head, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
+    aimGun, releaseGun, cycleLights, peerHead: () => together.head, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
     hold, placeAt, returnOrDrop, ejectCart, takeFromTurntable, loadLabel, plugIn, cycleChannel, nextEpisode, exitSit,
@@ -2513,6 +2654,7 @@ const xr = setupXR({
       if (controls.isLocked) controls.unlock();
       $('#start').hidden = true; $('#menu').hidden = true; together.enter({ inside: true, vr: true });
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
+      setTimeout(doContinue, 700);
     },
     onSessionEnd: () => { seated = null; together.enter({ vr: false }); driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
   },
@@ -2526,6 +2668,7 @@ const xr = setupXR({
       ...shows.map((s, i) => ({ label: `On demand · ${s.name}`, select: () => { const t = watchTarget(); if (t) { setTVSource(t, 'show:' + i); sitAt(t); } } })),
     ],
     roomStyles: () => [['', 'Classic'], ...HW.PKG.rooms.map((r) => [r.id, r.name])].map(([id, name]) => ({ id, name, active: id === (activeRoomStyle()?.id || '') })),
+    recent: recentGames, isFav, toggleFav, status: statusRows, roomRows,
     players: () => playerRows(), game: () => gameMenu(),
     setRoomStyle: (id) => { if (together.guest) return toast(`${together.peer?.name || 'The other player'} picks the room while you're visiting.`, true); settings.roomStyle = id; saveSettings(); xr.markReenter(); location.reload(); },
     comfort: () => settings,
@@ -2541,7 +2684,7 @@ const xr = setupXR({
           ...(browsing ? [] : [{ label: 'Sit and browse this TV', fn: () => enterSit(tv, 'browse'), close: true }]),
           { label: '◀ Back', fn: () => webTV.nav(tv, 'back') }, { label: '▶ Forward', fn: () => webTV.nav(tv, 'forward') },
           { label: '⟳ Reload', fn: () => webTV.nav(tv, 'reload') },
-          { label: 'Hang up', sub: 'Disconnect', fn: () => tv.webModem && hangUp(tv.webModem), close: true },
+          { label: 'Hang up', sub: 'Disconnect', fn: () => hangUpTV(tv), close: true },
         ],
         bookmarks: bookmarks(),
         open: (url) => { webTV.nav(tv, 'go', url); if (!browsing) enterSit(tv, 'browse'); },
@@ -2673,6 +2816,7 @@ function bindDrive() {
   try { await buildRoom(); }
   catch (e) { if (!settings.roomStyle) throw e; settings.roomStyle = ''; saveSettings(); toast('That room style is broken, back to Classic: ' + e.message, true, 8000); return setTimeout(() => location.reload(), 2500); }
   await buildWorld();
+  renderContinue();
   renderQuick();
   loadAllIA();
   // Drive video lengths are measured in the background; pick them up for the live schedule.
@@ -2693,5 +2837,5 @@ function bindDrive() {
   if (helper.mac && (helper.status.features || []).includes('party')) { together.start(); renderPlayers(); }
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { doContinue, voice, hangUpTV, placeAt, turntable, scene, undo, moves, setLights, cycleLights, get lights() { return lightLevel; }, statusRows, roomRows, swapPlayers, recentGames, toggleFav, isFav, renderContinue, webTV, dialUp, problems, settings, together, sender, liveItems, applyLive, gameMenu, playerRows, seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();

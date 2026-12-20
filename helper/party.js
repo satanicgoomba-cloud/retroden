@@ -7,10 +7,12 @@ const crypto = require('crypto');
 const MAX_MESSAGE = 4e6, AWAY_MS = 45000, QUIET_MS = 25000; // away: long enough to change rooms, which reloads the page
 const short = (s, n) => String(s ?? '').replace(/[\x00-\x1f<>]/g, '').slice(0, n);
 
+const tint = (c) => (Number.isInteger(c) && c >= 0 && c < 8 ? c : 0);
+
 function createParty({ log = console.log } = {}) {
   const people = new Map(); // public id → person
   const peerOf = (p) => (p.joined ? people.get(p.joined) : [...people.values()].find((q) => q.joined === p.id)) || null;
-  const card = (p) => p && { id: p.id, name: p.name, room: p.room, vr: p.vr };
+  const card = (p) => p && { id: p.id, name: p.name, color: p.color, room: p.room, vr: p.vr };
 
   function frame(op, data) {
     const n = data.length, h = Buffer.alloc(n < 126 ? 2 : n < 65536 ? 4 : 10);
@@ -38,7 +40,7 @@ function createParty({ log = console.log } = {}) {
     if (!p) { if (people.size >= 12) return conn.socket.destroy(); people.set(id, p = { id, joined: null }); }
     clearTimeout(p.timer);
     const old = p.socket; p.socket = conn.socket; conn.person = p; if (old && old !== conn.socket) old.destroy();
-    Object.assign(p, { name: short(o.name, 40) || 'Player', room: short(o.room, 200), vr: !!o.vr, inside: !!o.inside, wifi: conn.wifi });
+    Object.assign(p, { name: short(o.name, 24) || 'Player', color: tint(o.color), room: short(o.room, 200), vr: !!o.vr, inside: !!o.inside, wifi: conn.wifi });
     const q = peerOf(p);
     tell(p, { t: 'you', id, guest: !!p.joined, peer: card(q) });
     if (back && q) tell(q, { t: 'back', peer: card(p) });
@@ -58,7 +60,7 @@ function createParty({ log = console.log } = {}) {
     let o; try { o = JSON.parse(data.toString('utf8')); } catch { return; }
     if (o?.t === 'hello') return hello(conn, o);
     if (!p || !o) return;
-    if (o.t === 'me') { if (o.room !== undefined) p.room = short(o.room, 200); if (o.vr !== undefined) p.vr = !!o.vr; if (o.inside !== undefined) p.inside = !!o.inside; }
+    if (o.t === 'me') { if (o.room !== undefined) p.room = short(o.room, 200); if (o.vr !== undefined) p.vr = !!o.vr; if (o.name !== undefined) p.name = short(o.name, 24) || 'Player'; if (o.color !== undefined) p.color = tint(o.color); if (o.name !== undefined || o.color !== undefined) tell(peerOf(p), { t: 'card', peer: card(p) }); if (o.inside !== undefined) p.inside = !!o.inside; }
     else if (o.t === 'join') join(p, o.to);
     else if (o.t === 'leave') part(p);
   }

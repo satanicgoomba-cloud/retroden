@@ -22,7 +22,7 @@ const BUTTONS = { 8: 'A', 3: 'A', 0: 'X', 9: 'Y', 1: 'START', 2: 'START', 10: 'Z
 const X = '(0.5 + (`Axis MAIN X +` - `Axis MAIN X -`) * 0.5)', Y = '(0.5 + (`Axis MAIN Y +` - `Axis MAIN Y -`) * 0.5)';
 const SEEN = '(1 - `Button L`) * 0.1'; // the remote's camera sees nothing while you point away from the TV
 const INI = {
-  Dolphin: `[Analytics]\nPermissionAsked = True\nEnabled = False\n[AutoUpdate]\nUpdateTrack =\n[Core]\nWiimoteSource0 = 1\nWiimoteSource1 = 1\n[Interface]\nConfirmStop = False\nSkipNKitWarning = True\nUsePanicHandlers = False\nPauseOnFocusLost = False\n[Input]\nBackgroundInput = True\n[DSP]\nVolume = 0\nDumpAudio = True\nDumpAudioSilent = True\n[Movie]\nDumpFrames = True\nDumpFramesSilent = True\n[Display]\nRenderWindowWidth = 640\nRenderWindowHeight = 512\nRenderToMain = False\nFullscreen = False\n`,
+  Dolphin: `[General]\nHotkeysRequireFocus = False\n[Analytics]\nPermissionAsked = True\nEnabled = False\n[AutoUpdate]\nUpdateTrack =\n[Core]\nWiimoteSource0 = 1\nWiimoteSource1 = 1\n[Interface]\nConfirmStop = False\nSkipNKitWarning = True\nUsePanicHandlers = False\nPauseOnFocusLost = False\n[Input]\nBackgroundInput = True\n[DSP]\nVolume = 0\nDumpAudio = True\nDumpAudioSilent = True\n[Movie]\nDumpFrames = True\nDumpFramesSilent = True\n[Display]\nRenderWindowWidth = 640\nRenderWindowHeight = 512\nRenderToMain = False\nFullscreen = False\n`,
   GFX: '[Settings]\nInternalResolution = 1\nDumpFramesAsImages = True\nPNGCompressionLevel = 0\nShowFPS = False\n', // level 0: anything higher slows the game down
   WiimoteNew: ['gun', 'gun2'].map((pipe, i) => [`[Wiimote${i + 1}]`, `Device = Pipe/0/${pipe}`, 'Source = 1', 'Buttons/A = `Button A`', 'Buttons/B = `Button B`', 'Buttons/1 = `Button X`', 'Buttons/2 = `Button Y`', 'Buttons/+ = `Button START`', 'Buttons/- = `Button Z`',
     ...['Up', 'Down', 'Left', 'Right'].map((d) => `D-Pad/${d} = \`Button D_${d.toUpperCase()}\``),
@@ -31,6 +31,10 @@ const INI = {
 };
 // Where the remote's camera sees the sensor bar when you aim at x, y of the picture (0…1). Measured in House of the Dead.
 const camera = (x, y) => [0.5 - (x * 640 - 319) / 1445, 0.5 + (y * 512 - 140) / 865];
+
+// Save states and reset are Dolphin's own hotkeys, pressed through a pipe of their own.
+INI.Hotkeys = ['[Hotkeys]', 'Device = Pipe/0/keys', 'Save State/Save State Slot 1 = `Button A`', 'Load State/Load State Slot 1 = `Button B`', 'General/Reset = `Button X`'].join('\n') + '\n';
+const KEYS = { save: 'A', load: 'B', reset: 'X' };
 
 function pixels(png) { // an uncompressed PNG from Dolphin → raw RGB
   let p = 8, w = 0, h = 0; const parts = [];
@@ -91,9 +95,9 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     await shut(game);
     fs.mkdirSync(path.join(user, 'Config'), { recursive: true }); fs.mkdirSync(path.join(user, 'Pipes'), { recursive: true });
     for (const k in INI) fs.writeFileSync(path.join(user, 'Config', k + '.ini'), INI[k]);
-    const fifos = ['gun', 'gun2'].map((n) => path.join(user, 'Pipes', n)); // one per player
+    const fifos = ['gun', 'gun2', 'keys'].map((n) => path.join(user, 'Pipes', n)); // one per player, and one for Dolphin itself
     for (const f of fifos) if (!fs.existsSync(f)) await run('/usr/bin/mkfifo', [f]);
-    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, wav: null, wavPos: 0, guns: [], timers: [], dead: false, watchers: createWatchers({ onLeave: () => { if (!g.dead) letGo(g, 1); } }) };
+    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, next: 1, seen: Date.now(), enc: null, gameId: /\[([A-Z0-9]{6})\]/.exec(file)?.[1] || '', wav: null, wavPos: 0, guns: [], timers: [], dead: false, watchers: createWatchers({ onLeave: () => { if (!g.dead) { letGo(g, 0); letGo(g, 1); } } }) };
     try {
       await ramDisk();
       for (const f of fifos) g.guns.push({ pipe: fs.openSync(f, fs.constants.O_RDWR | fs.constants.O_NONBLOCK), hold: 0, down: false, downAt: 0 });
@@ -191,12 +195,26 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
     req.socket.setNoDelay(true);
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
     g.res = res; g.ack = g.seq; g.seen = Date.now(); say(g, { hello: true });
-    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) letGo(g, 0); } });
+    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) { letGo(g, 0); letGo(g, 1); } } });
   }
 
   // ---------- aim and buttons in. Player 0 started the game, player 1 joined it; each has a Wii Remote.
   const letGo = (g, p) => { trigger(g, p, false); send(g, p, ...new Set(Object.values(BUTTONS).map((b) => 'RELEASE ' + b)), 'PRESS L'); };
   function send(g, p, ...lines) { const n = g.guns[p]; if (n) try { fs.writeSync(n.pipe, lines.join('\n') + '\n'); } catch (e) { if (e.code !== 'EAGAIN') throw e; } }
+  // The state's file tells when Dolphin has finished; its name starts with the game's id.
+  const states = path.join(user, 'StateSaves');
+  const stateFile = (g) => { try { return fs.readdirSync(states).filter((f) => f.endsWith('.s01') && (!g.gameId || f.startsWith(g.gameId))).map((f) => ({ f, at: fs.statSync(path.join(states, f)).mtimeMs, size: fs.statSync(path.join(states, f)).size })).sort((a, b) => b.at - a.at)[0] || null; } catch { return null; } };
+  async function key(g, what) {
+    if (g.keying) return; g.keying = true;
+    try {
+      const was = stateFile(g), t = Date.now();
+      if (what === 'load' && !was) return say(g, { note: 'No saved state yet' });
+      send(g, 2, 'PRESS ' + KEYS[what]); await sleep(120); if (!g.dead) send(g, 2, 'RELEASE ' + KEYS[what]);
+      if (what !== 'save') { await sleep(500); return say(g, { note: what === 'load' ? 'State loaded' : 'Reset' }); }
+      for (let size = -1; Date.now() - t < 8000 && !g.dead;) { await sleep(250); const s = stateFile(g); if (s && s.at >= t - 1000 && s.at !== was?.at) { if (s.size === size && size > 0) return say(g, { note: 'State saved' }); size = s.size; } }
+      if (!g.dead) say(g, { note: 'Could not save the state' });
+    } finally { g.keying = false; }
+  }
   function aim(g, p, x, y) { const c = camera(x, y).map((v) => Math.max(0, Math.min(1, v)).toFixed(4)); send(g, p, 'RELEASE L', `SET MAIN ${c[0]} ${c[1]}`); }
   function trigger(g, p, on) { // held for at least 3 frames, or the game can miss it
     const n = g.guns[p]; if (!n) return;
@@ -211,6 +229,7 @@ function createWii({ stateDir, dolphinApp, findRom, log = console.log }) {
       if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) aim(g, e[3] === 1 ? 1 : 0, e[1], e[2]);
       else if (e[0] === 'off') send(g, e[1] === 1 ? 1 : 0, 'PRESS L');
       else if (e[0] === 'pull') trigger(g, e[2] === 1 ? 1 : 0, !!e[1]);
+      else if (Object.hasOwn(KEYS, e[0])) key(g, e[0]).catch(() => {});
       else if (e[0] === 'btn' && Object.hasOwn(BUTTONS, e[1])) send(g, e[3] === 1 ? 1 : 0, (e[2] ? 'PRESS ' : 'RELEASE ') + BUTTONS[e[1]]);
     }
     return { ok: true };

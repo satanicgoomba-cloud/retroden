@@ -1,8 +1,8 @@
 // Runs one arcade game in a libretro core (FBNeo) with no window, for helper/arcade.js, which compiles this the first
 // time it's needed: clang -O2 -o host arcade-host.c -framework CoreGraphics -framework ImageIO -framework CoreFoundation
-//   host <core.dylib> <game.zip> <system folder> <save folder> <gun: 0|1>
+//   host <core.dylib> <game.zip> <system folder> <save folder> <gun: 0|1> <save state file>
 // Out: [type][length, 32 bits][data]: 1 = a JPEG picture, 2 = stereo 16-bit sound, 3 = JSON.
-// In, one per line: "aim <player> x y" (0…1 from the top left), "off <player>", "reset", "btn <player> <libretro pad button> <0|1>".
+// In, one per line: "aim <player> x y" (0…1 from the top left), "off <player>", "reset", "save", "load", "btn <player> <libretro pad button> <0|1>".
 // It stops when its input closes, so it can never outlive the helper.
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -24,7 +24,7 @@ struct variable { const char *key, *value; };
 enum { DEV_JOYPAD = 1, DEV_LIGHTGUN = 4 };
 
 static const char *sysDir, *saveDir;
-static int gun, format, rotation, eof, again; // format: 0 = 0RGB1555, 1 = XRGB8888, 2 = RGB565
+static int gun, format, rotation, eof, again, keep; // format: 0 = 0RGB1555, 1 = XRGB8888, 2 = RGB565
 static double aimX[2] = { 0.5, 0.5 }, aimY[2] = { 0.5, 0.5 }, aspect = 0; static bool off[2] = { false, true };
 static bool pad[4][16];
 static uint32_t *pic; static size_t picSize; static bool fresh; static unsigned picW, picH;
@@ -92,12 +92,29 @@ static void poll(void) {
       if (sscanf(s, "aim %u %lf %lf", &p, &x, &y) == 3 && p < 2) { aimX[p] = x; aimY[p] = y; off[p] = x < 0 || x > 1 || y < 0 || y > 1; }
       else if (sscanf(s, "off %u", &p) == 1 && p < 2) off[p] = true;
       else if (!strcmp(s, "reset")) again = 1;
+      else if (!strcmp(s, "save")) keep = 1;
+      else if (!strcmp(s, "load")) keep = 2;
       else if (sscanf(s, "btn %u %u %u", &p, &i, &v) == 3 && p < 4 && i < 16) pad[p][i] = v;
       s = e + 1;
     }
     n -= s - b; memmove(b, s, n);
     if (n == sizeof b - 1) n = 0;
   }
+}
+// Save states: written beside the old one first, so a full disk can't cost you the state you had.
+static const char *stateSave(const char *file, size_t n, bool (*get)(void *, size_t)) {
+  if (!n) return "This game can't save states";
+  uint8_t *b = calloc(1, n); char tmp[2048]; snprintf(tmp, sizeof tmp, "%s.new", file);
+  bool ok = b && get(b, n); FILE *f = ok ? fopen(tmp, "wb") : NULL;
+  ok = f && fwrite(b, 1, n, f) == n; if (f && fclose(f)) ok = false;
+  free(b); if (ok) ok = !rename(tmp, file); else remove(tmp);
+  return ok ? "State saved" : "Could not save the state";
+}
+static const char *stateLoad(const char *file, bool (*set)(const void *, size_t)) {
+  FILE *f = fopen(file, "rb"); if (!f) return "No saved state yet";
+  fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+  uint8_t *b = n > 0 ? malloc(n) : NULL; bool ok = b && fread(b, 1, n, f) == (size_t)n; fclose(f);
+  ok = ok && set(b, n); free(b); return ok ? "State loaded" : "That saved state doesn't fit this game any more";
 }
 static int16_t input(unsigned port, unsigned dev, unsigned index, unsigned id) {
   if (port > 3) return 0;
@@ -129,7 +146,7 @@ static double now(void) { static mach_timebase_info_data_t t; if (!t.denom) mach
 static void sleepUntil(double s) { static mach_timebase_info_data_t t; mach_timebase_info(&t); mach_wait_until((uint64_t)(s * 1e9 * t.denom / t.numer)); }
 
 int main(int argc, char **argv) {
-  if (argc < 6) return 2;
+  if (argc < 7) return 2;
   sysDir = argv[3]; saveDir = argv[4]; gun = atoi(argv[5]);
   // only our messages may go out this way: anything the core prints goes to the error output instead
   int real = dup(1); dup2(2, 1); stdout = fdopen(real, "w"); setvbuf(stdout, NULL, _IOFBF, 1 << 18);
@@ -141,7 +158,8 @@ int main(int argc, char **argv) {
   FN(void, set_audio_sample, void (*)(int16_t, int16_t)); FN(void, set_audio_sample_batch, size_t (*)(const int16_t *, size_t));
   FN(void, set_input_poll, void (*)(void)); FN(void, set_input_state, int16_t (*)(unsigned, unsigned, unsigned, unsigned));
   FN(void, init, void); FN(bool, load_game, const struct game_info *); FN(void, get_system_av_info, struct av_info *);
-  FN(void, set_controller_port_device, unsigned, unsigned); FN(void, run, void); FN(void, reset, void); FN(void, unload_game, void); FN(void, deinit, void);
+  FN(void, set_controller_port_device, unsigned, unsigned); FN(void, run, void); FN(void, reset, void); FN(void, unload_game, void);
+  FN(size_t, serialize_size, void); FN(bool, serialize, void *, size_t); FN(bool, unserialize, const void *, size_t); FN(void, deinit, void);
   set_environment(environment); set_video_refresh(video); set_audio_sample(audioOne); set_audio_sample_batch(audioBatch); set_input_poll(poll); set_input_state(input);
   init();
   struct game_info g = { argv[2], NULL, 0, NULL };
@@ -152,6 +170,7 @@ int main(int argc, char **argv) {
   say("{\"rate\":%d,\"fps\":%.3f}", (int)(av.timing.rate + 0.5), fps); shape(&av.geometry);
   while (!eof) {
     if (again) { again = 0; reset(); }
+    if (keep) { const char *m = keep == 1 ? stateSave(argv[6], serialize_size(), serialize) : stateLoad(argv[6], unserialize); keep = 0; say("{\"note\":\"%s\"}", m); }
     double t = now(); run();
     if (sndLen) { out(2, snd, sndLen * 2); sndLen = 0; }
     if (fresh) { fresh = false; picture(); }

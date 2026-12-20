@@ -99,6 +99,8 @@ export class EmuInstance {
   tap(f) { try { return !!this.frame.contentWindow.__tap(f); } catch { return false; } }
   /** Light gun: aim at x, y of the picture (0…1 from the top left), trigger pulled or not. */
   aim(x, y, pull) { this._off = false; this.send({ type: 'gun', x, y, pull: !!pull }); }
+  /** Players 1 and 2 trade controllers. */
+  setSwap(on) { this.swapped = !!on; this.send({ type: 'swap', on: !!on }); }
   reset() { this.send({ type: 'reset' }); }
   saveState() { this.send({ type: 'saveState' }); }
   loadState() { this.send({ type: 'loadState' }); }

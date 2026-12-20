@@ -38,10 +38,10 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     const core = corePath();
     if (!core) throw fail('The FBNeo core is needed on the Mac for this game: RetroArch → Online Updater → Core Downloader → Arcade (FinalBurn Neo)');
     await shut(game);
-    for (const d of ['system', 'saves']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+    for (const d of ['system', 'saves', 'states']) fs.mkdirSync(path.join(dir, d), { recursive: true });
     const bin = await host().catch((e) => { throw e.code ? e : fail('Could not build the arcade player: ' + e.message, 500); });
-    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, seen: Date.now(), info: {}, dead: false, parts: [], have: 0, watchers: createWatchers({ onLeave: () => { if (!g.dead) letGo(g, 1); } }) };
-    const p = g.proc = spawn(bin, [core, rom, path.join(dir, 'system'), path.join(dir, 'saves'), gun ? '1' : '0'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const g = { id: crypto.randomBytes(12).toString('hex'), res: null, seq: 0, ack: 0, seen: Date.now(), info: {}, dead: false, parts: [], have: 0, watchers: createWatchers({ onLeave: () => { if (!g.dead) { letGo(g, 0); letGo(g, 1); } } }) };
+    const p = g.proc = spawn(bin, [core, rom, path.join(dir, 'system'), path.join(dir, 'saves'), gun ? '1' : '0', path.join(dir, 'states', path.basename(rom, path.extname(rom)) + '.state')], { stdio: ['pipe', 'pipe', 'ignore'] });
     game = g;
     p.stdin.on('error', () => {});
     p.stdout.on('data', (b) => read(g, b));
@@ -76,7 +76,7 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     }
   }
   function got(g, type, d) {
-    if (type === 3) { let o; try { o = JSON.parse(d); } catch { return; } Object.assign(g.info, o); if (o.rate || o.aspect) say(g, { rate: o.rate, aspect: o.aspect }); return; }
+    if (type === 3) { let o; try { o = JSON.parse(d); } catch { return; } Object.assign(g.info, o); if (o.note) return say(g, { note: o.note }); if (o.rate || o.aspect) say(g, { rate: o.rate, aspect: o.aspect }); return; }
     if (!g.res || g.dead) return;
     if (type === 2) { if (g.res.writableLength < 1e6) put(g, 2, d); return; }
     if (g.seq - g.ack > MAX_BEHIND || g.res.writableLength > 400000) return; // the Wi-Fi is behind: skip this one
@@ -102,7 +102,7 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
     g.res = res; g.ack = g.seq; g.seen = Date.now();
     say(g, { hello: true, rate: g.info.rate, aspect: g.info.aspect });
-    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) letGo(g, 0); } });
+    res.on('close', () => { if (g.res === res) { g.res = null; g.seen = Date.now(); if (!g.dead) { letGo(g, 0); letGo(g, 1); } } });
   }
 
   // ---------- aim and buttons in. Player 0 started the game, player 1 joined it.
@@ -122,7 +122,7 @@ function createArcade({ stateDir, corePath, findRom, log = console.log }) {
       if (e[0] === 'aim' && Number.isFinite(e[1]) && Number.isFinite(e[2])) send(g, `aim ${e[3] === 1 ? 1 : 0} ${e[1].toFixed(4)} ${e[2].toFixed(4)}`);
       else if (e[0] === 'off') send(g, `off ${e[1] === 1 ? 1 : 0}`);
       else if (e[0] === 'pull') button(g, e[2] === 1 ? 1 : 0, 0, !!e[1]);
-      else if (e[0] === 'reset') send(g, 'reset');
+      else if (['reset', 'save', 'load'].includes(e[0])) send(g, e[0]);
       else if (e[0] === 'btn' && Number.isInteger(e[1]) && e[1] >= 0 && e[1] < 16 && [0, 1, 2, 3].includes(e[3] || 0)) button(g, e[3] || 0, e[1], !!e[2]);
     }
     return { ok: true };

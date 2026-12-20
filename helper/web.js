@@ -26,13 +26,15 @@ async function capture(key, w, h) {
     preferCurrentTab: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude', monitorTypeSurfaces: 'exclude', systemAudio: 'exclude',
   });
   const v = s.getVideoTracks()[0]; if (v) v.contentHint = 'motion';
-  stop(key); caps[key] = { stream: s };
+  stop(key); caps[key] = { stream: s, pcs: {} };
   return s.getTracks().map((t) => t.kind);
 }
-async function offer(key) {
+async function offer(key, view) { // view: '' is who dialled up, anything else another player watching the same tab
   const c = caps[key]; if (!c) throw new Error('not captured');
-  if (c.pc) c.pc.close();
-  const pc = c.pc = new RTCPeerConnection();
+  if (c.pcs[view]) c.pcs[view].close();
+  else if (Object.keys(c.pcs).length > 3) throw new Error('Too many viewers');
+  const pc = c.pcs[view] = new RTCPeerConnection();
+  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') { pc.close(); if (c.pcs[view] === pc) delete c.pcs[view]; } };
   for (const t of c.stream.getTracks()) {
     const snd = pc.addTrack(t, c.stream);
     if (t.kind === 'video') { // H.264 first: hardware encode on the Mac, hardware decode on the Quest
@@ -48,8 +50,8 @@ async function offer(key) {
   await new Promise((r) => { if (pc.iceGatheringState === 'complete') return r(); pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && r()); setTimeout(r, 2500); });
   return JSON.stringify(pc.localDescription);
 }
-async function answer(key, a) {
-  const c = caps[key]; if (!c || !c.pc) throw new Error('no offer');
+async function answer(key, a, view) {
+  const c = caps[key]; if (!c || !c.pcs[view]) throw new Error('no offer');
   const d = JSON.parse(a);
   // start the video at a sharp bitrate instead of ramping up from ~300 kbps
   const BR = 'x-google-start-bitrate=4000;x-google-min-bitrate=1500;x-google-max-bitrate=8000';
@@ -63,9 +65,9 @@ async function answer(key, a) {
     if (r && !lines.some((x) => x.startsWith('a=fmtp:' + r[1] + ' '))) out.push('a=fmtp:' + r[1] + ' ' + BR);
   }
   d.sdp = out.join('\\r\\n');
-  await c.pc.setRemoteDescription(d); return true;
+  await c.pcs[view].setRemoteDescription(d); return true;
 }
-function stop(key) { const c = caps[key]; if (!c) return; try { c.pc && c.pc.close(); } catch (e) {} c.stream.getTracks().forEach((t) => t.stop()); delete caps[key]; }
+function stop(key) { const c = caps[key]; if (!c) return; for (const v in c.pcs) try { c.pcs[v].close(); } catch (e) {} c.stream.getTracks().forEach((t) => t.stop()); delete caps[key]; }
 function size(key) { const c = caps[key]; const st = c && c.stream.getVideoTracks()[0]?.getSettings(); return st ? [Math.round(st.width / (st.screenPixelRatio || 1)), Math.round(st.height / (st.screenPixelRatio || 1))] : null; }
 async function scale(key, w, h) { const t = caps[key]?.stream.getVideoTracks()[0]; if (t) await t.applyConstraints({ resizeMode: 'crop-and-scale', width: { max: w }, height: { max: h }, frameRate: { ideal: 30, max: 30 } }); return size(key); }
 function alive(key) { const c = caps[key]; return !!c && c.stream.getTracks().some((t) => t.readyState === 'live'); }
@@ -230,8 +232,9 @@ function createWeb({ stateDir, helperUrl, chromeApp, localHosts = () => [], log 
       }
     } catch {}
   }
-  async function offer({ tv }) { const t = need(tv); touch(); return { sdp: await evaluate(hostSession, `offer(${JSON.stringify(tv)})`), w: t.w, h: t.h }; }
-  async function answer({ tv, sdp }) { need(tv); await evaluate(hostSession, `answer(${JSON.stringify(tv)}, ${JSON.stringify(String(sdp))})`); return { ok: true }; }
+  const viewer = (v) => JSON.stringify(/^[\w-]{1,40}$/.test(v || '') ? v : '');
+  async function offer({ tv, view }) { const t = need(tv); touch(); return { sdp: await evaluate(hostSession, `offer(${JSON.stringify(tv)}, ${viewer(view)})`), w: t.w, h: t.h }; }
+  async function answer({ tv, sdp, view }) { need(tv); await evaluate(hostSession, `answer(${JSON.stringify(tv)}, ${JSON.stringify(String(sdp))}, ${viewer(view)})`); return { ok: true }; }
   function need(tv) { const t = tabs.get(tv); if (!t || !ws) throw Object.assign(new Error('That TV is not online'), { code: 404 }); return t; }
 
   async function input({ tv, events }) {

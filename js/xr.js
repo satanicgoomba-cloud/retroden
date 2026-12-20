@@ -344,6 +344,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   // ---------------------------------------------------------------- light gun
   // Held, or put into your hand when you sit down to a light gun game. It shoots exactly where the hand points.
   let prop = null, gunSide = 'right', kick = 0; // prop: the gun you get while sitting
+  const _tilt = new THREE.Quaternion(), _te = new THREE.Euler();
   const gunBusy = new Set(); // hands whose trigger went down on a menu
   function gunUpdate(dt, sit, menuOpen) {
     const heldGun = hands.find((h) => h.holding?.kind === 'gun') || null;
@@ -359,6 +360,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (heldGun && g.parent !== scene) scene.attach(g);
     kick = Math.max(0, kick - dt * 9);
     h.ctrl.matrixWorld.decompose(g.position, g.quaternion, _wp); // (_wp: scale, unused)
+    if (settings.gunPitch || settings.gunYaw) g.quaternion.multiply(_tilt.setFromEuler(_te.set((settings.gunPitch || 0) * Math.PI / 180, -(settings.gunYaw || 0) * Math.PI / 180, 0))); // your own aim correction
     const up = _o.set(0, 1, 0).applyQuaternion(g.quaternion), dir = new THREE.Vector3(0, 0, -1).applyQuaternion(g.quaternion);
     const from = g.position.clone().addScaledVector(up, GUN_SIGHT);
     g.position.addScaledVector(dir, -0.012 * kick); g.scale.setScalar(1);
@@ -367,7 +369,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (!h.btn.trigger) gunBusy.delete(h); else if (onPanel(h)) gunBusy.add(h);
     const shot = menuOpen && onPanel(h) ? (api.releaseGun(), null) : api.aimGun(from, dir, h.btn.trigger && !gunBusy.has(h));
     h.gunPoint = shot ? shot.point : null;
-    if (shot?.fired || (!shot && down(h, 'trigger') && !onPanel(h))) { kick = 1; pulse(h.src, shot ? 0.9 : 0.3, 45); }
+    if (shot?.fired || (!shot && down(h, 'trigger') && !onPanel(h))) { kick = 1; const r = settings.gunRumble ?? 1; if (r) pulse(h.src, (shot ? 0.9 : 0.3) * r, 45); }
     return h;
   }
 
@@ -525,13 +527,14 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function remoteKeys() {
     for (const h of hands) {
       if (h.holding?.kind !== 'remote') { h.rem = null; continue; }
-      const was = h.rem || { trigger: true, a: true, b: true }, now = { trigger: !!h.btn.trigger, a: !!h.btn.a, b: !!h.btn.b }; // (what was already down when you took it doesn't count)
+      const was = h.rem || { trigger: true, a: true, b: true, stick: true }, now = { trigger: !!h.btn.trigger, a: !!h.btn.a, b: !!h.btn.b, stick: !!h.btn.stick }; // (what was already down when you took it doesn't count)
       h.rem = now; if (onPanel(h)) continue; // a menu click
       const A = api.actionsFor(null);
       if (now.trigger && !was.trigger) runAction(A.click, h);
       if (now.a && !was.a) runAction(A.e, h);
       if (now.b && !was.b) runAction(A.g, h);
-      h.btn.trigger = h.btn.a = h.btn.b = false;
+      if (now.stick && !was.stick) { api.cycleLights(); pulse(h.src, 0.4, 20); }
+      h.btn.trigger = h.btn.a = h.btn.b = h.btn.stick = false;
     }
   }
   const pointing = (item) => { const h = hands.find((x) => x.holding === item); return h ? rayOf(h) : null; };
@@ -776,7 +779,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       // a light gun puts a small dot where it's aimed
       if (h === gunHand) {
         h.laser.visible = h.dot.visible = false;
-        if (h.gunPoint) { h.dot.position.copy(h.gunPoint); h.dot.visible = true; }
+        if (h.gunPoint) { h.dot.position.copy(h.gunPoint); h.dot.visible = settings.gunDot !== false; }
       }
       // hover haptics
       const hk = h.near?.item || (touch ? touch.item.key + ':' + touch.mesh.name : null) || h.ray?.item || null;
@@ -817,7 +820,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function describe(h) {
     if (h.holding) {
       const it = h.holding, A = api.actionsFor(h.target), lines = [A.title || nameOf(it)];
-      if (it.kind === 'remote') return [A.title, `Trigger: channel up · ${h.hand === 'left' ? 'X' : 'A'}: channel down · ${h.hand === 'left' ? 'Y' : 'B'}: ${A.g[0]}`];
+      if (it.kind === 'remote') return [A.title, `Trigger: channel up · ${h.hand === 'left' ? 'X' : 'A'}: channel down · ${h.hand === 'left' ? 'Y' : 'B'}: ${A.g[0]} · stick click: lights`];
       const rc = receiverFor(it, SLOT_RELEASE);
       const acts = [];
       if (it.kind === 'tv' && !sitState) acts.push(`Right stick ↑/↓: size ${Math.round(it.scale * 100)}%`);
@@ -974,7 +977,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         if (h.gunPoint) out.d = h.gunPoint.toArray().map((n) => +n.toFixed(3)); }
       return out;
     },
-    update, attach, drop: (item) => drop(item), boot, enter, webFocus,
+    get menu() { return menu; }, ensureMenu, update, attach, drop: (item) => drop(item), boot, enter, webFocus,
     libraryReady: () => { libKnown = true; libStatus(); },
     exit: () => session?.end(),
     setComfort: (k, v) => setComfort(k, v),

@@ -11,6 +11,7 @@ export class PeerGame extends StreamedGame {
   aim(x, y, pull) { this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4), pull ? 1 : 0]); }
   aimOff() { if (this._off) return; this._off = true; this._push(['off']); }
   input(index, value, player = 0) { if (!this._dead) this._push(['btn', index, value, player]); } // sticks need their full value
+  setSwap(on) { this.swapped = !!on; } // (the other side trades the controllers)
   command(what) { this.send({ t: 'cmd', no: this.no, what }); }
   saveState() { this.command('saveState'); } loadState() { this.command('loadState'); } reset() { this.command('reset'); }
   _close() {}

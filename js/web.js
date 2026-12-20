@@ -21,7 +21,7 @@ export function createWebTV({ helper, ensureAudio, toast }) {
 
   async function connect(tv) {
     const w = tv.web;
-    const r = await post('offer', { tv: tv.key });
+    const r = await post('offer', { tv: tv.key, view: w.view });
     if (r.error) throw new Error(r.error);
     if (tv.web !== w) return;
     if (w.pc) w.pc.close();
@@ -39,24 +39,31 @@ export function createWebTV({ helper, ensureAudio, toast }) {
     await pc.setRemoteDescription(JSON.parse(r.sdp));
     await pc.setLocalDescription(await pc.createAnswer());
     await new Promise((ok) => { if (pc.iceGatheringState === 'complete') return ok(); pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && ok()); setTimeout(ok, 2500); });
-    const a = await post('answer', { tv: tv.key, sdp: JSON.stringify(pc.localDescription) });
+    const a = await post('answer', { tv: tv.key, view: w.view, sdp: JSON.stringify(pc.localDescription) });
     if (a.error) throw new Error(a.error);
     w.size = [r.w, r.h];
   }
 
+  /** Watch (and use) the page another player has open on this TV. */
+  async function join(tv) {
+    if (tv.web) return;
+    start(tv); tv.web.view = 'p2-' + crypto.getRandomValues(new Uint32Array(2)).join('-'); tv.web.guest = true;
+    try { await connect(tv); refreshState(tv); } catch (e) { await offline(tv); throw e; }
+  }
   /** Put this TV online (opens its tab on the Mac, or reconnects to the one it already has). */
   async function online(tv, url) {
-    if (!tv.web) {
-      const video = document.createElement('video');
-      video.playsInline = true; video.autoplay = true; video.muted = true; // sound goes through Web Audio (spatial)
-      const texture = new THREE.VideoTexture(video); texture.colorSpace = THREE.SRGBColorSpace;
-      tv.web = { video, texture, pc: null, stream: null, size: sizeFor(tv), url: url || HOME, title: '', queue: [], last: 0 };
-    }
+    if (!tv.web) start(tv, url);
     const [w, h] = sizeFor(tv);
     const r = await post('open', { tv: tv.key, url, w, h });
     if (r.error) throw new Error(r.error);
     await connect(tv);
     refreshState(tv);
+  }
+  function start(tv, url) {
+      const video = document.createElement('video');
+      video.playsInline = true; video.autoplay = true; video.muted = true; // sound goes through Web Audio (spatial)
+      const texture = new THREE.VideoTexture(video); texture.colorSpace = THREE.SRGBColorSpace;
+      tv.web = { video, texture, pc: null, stream: null, size: sizeFor(tv), url: url || HOME, title: '', queue: [], last: 0 };
   }
   /** Hang up: closes the tab on the Mac. */
   async function offline(tv) {
@@ -65,7 +72,7 @@ export function createWebTV({ helper, ensureAudio, toast }) {
     try { w.pc?.close(); } catch {}
     w.video.srcObject = null; w.texture.dispose();
     try { w.audioSrc?.disconnect(); } catch {}
-    await post('close', { tv: tv.key }).catch(() => {});
+    if (!w.guest) await post('close', { tv: tv.key }).catch(() => {});
   }
   const ready = (tv) => !!tv.web && tv.web.video.readyState >= 2 && tv.web.video.videoWidth > 0;
 
@@ -135,7 +142,7 @@ export function createWebTV({ helper, ensureAudio, toast }) {
     if (s && !s.error && tv.web) { tv.web.url = s.url; tv.web.title = s.title; tv.web.editable = !!s.editable; tv.web.back = s.back; tv.web.forward = s.forward; tv.web.onState?.(); }
   }
 
-  return { online, offline, ready, updateAudio, hitToPage, pagePoint, send, nav, refreshState };
+  return { online, join, offline, ready, updateAudio, hitToPage, pagePoint, send, nav, refreshState };
 }
 
 // ---------------------------------------------------------------- dial-up sound

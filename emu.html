@@ -202,6 +202,12 @@ notification_show_remap_load = "false"
   const stateKey = () => 'https://retroden.invalid/state/' + encodeURIComponent(window.EJS_gameName);
   const gm = () => window.EJS_emulator && window.EJS_emulator.gameManager;
   const say = (t) => { try { window.EJS_emulator.displayMessage(t); } catch {} post({ type: 'toast', text: t }); };
+  let traded = false; const pressed = new Map(); // players 1 and 2 can trade controllers, whoever the buttons come from
+  function trade(on) {
+    const g = gm(); if (!g) return;
+    if (!g.__plain) { const plain = g.__plain = g.simulateInput.bind(g); g.simulateInput = (p, i, v) => { const to = traded && p < 2 ? 1 - p : p; if (v) pressed.set(to + ':' + i, [to, i]); else pressed.delete(to + ':' + i); plain(to, i, v); }; }
+    for (const [p, i] of pressed.values()) g.__plain(p, i, 0); pressed.clear(); traded = !!on;
+  }
   async function saveState() {
     try { const st = gm().getState(); const c = await caches.open(STATES); await c.put(stateKey(), new Response(st)); say('State saved'); }
     catch (e) { say('This system cannot save states'); }
@@ -221,6 +227,7 @@ notification_show_remap_load = "false"
     const d = e.data; if (!d || d.to !== 'retroden-emu') return;
     if (d.type === 'input') { try { gm().simulateInput(d.player || 0, d.index, d.value); } catch {} }
     if (d.type === 'gun') aimGun(d);
+    if (d.type === 'swap') trade(d.on);
     if (d.type === 'reset') { try { gm().restart(); say('Reset'); } catch {} }
     if (d.type === 'saveState') saveState();
     if (d.type === 'loadState') loadState();
