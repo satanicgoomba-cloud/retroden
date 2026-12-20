@@ -33,6 +33,7 @@ export const HARDWARE = {
   coleco:    { kind: 'console', size: [0.34, 0.07, 0.22], color: 0x202020, accent: 0x707070, slot: 'top', pad: 'stick', pads: 2 },
   jaguar:    { kind: 'console', size: [0.25, 0.08, 0.22], color: 0x111111, accent: 0xc02020, slot: 'top', pad: 'pad', pads: 1 },
   arcade:    { kind: 'cabinet', size: [0.7, 1.75, 0.75], color: 0x1c1c3a, accent: 0xe02060, slot: 'front', pad: 'none', pads: 0, screen: [0.5, 0.38] },
+  supergun:  { kind: 'console', size: [0.3, 0.07, 0.22], color: 0x23252e, accent: 0xe02060, slot: 'top', pad: 'stick', pads: 2 }, // the arcade box for a TV
   gb:        { kind: 'handheld', size: [0.09, 0.148, 0.032], color: 0xc9c6bc, accent: 0x7b8b4a, slot: 'top', screen: [0.047, 0.043] },
   gbc:       { kind: 'handheld', size: [0.078, 0.133, 0.027], color: 0x7a3aa0, accent: 0x222222, slot: 'top', screen: [0.044, 0.04] },
   gba:       { kind: 'handheld', size: [0.144, 0.082, 0.025], color: 0x4b3f8a, accent: 0x222222, slot: 'top', screen: [0.061, 0.041] },

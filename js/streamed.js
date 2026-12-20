@@ -1,15 +1,18 @@
-// A Wii light gun game running in Dolphin on the Mac (helper/wii.js), behaving like a browser core (EmuInstance):
+// A game running on the Mac (a Wii light gun game in Dolphin: helper/wii.js; an arcade game the browser can't run yet:
+// helper/arcade.js) that behaves like a browser core (EmuInstance):
 // its picture is a texture for the TV, its sound plays in the room, and aim and buttons go back to the Mac.
 import * as THREE from 'three';
 
-export class DolphinInstance {
-  constructor({ helper, file, onStart, onEnd }) {
-    Object.assign(this, { helper, onStart, onEnd, gun: 'wii', tip: 'Trigger shoots · point off the screen to reload · A: OK · B: skip', aspect: 1.25, texture: null, canvas: null, frames: 0 });
+const WII_TIP = 'Trigger shoots · point off the screen to reload · A: OK · B: skip';
+export class StreamedGame {
+  /** api: 'wii' or 'arcade'. reload: the pad button that reloads, pressed when you point off the screen. */
+  constructor({ helper, file, api = 'wii', gun = 'wii', tip = WII_TIP, reload = null, onStart, onEnd }) {
+    Object.assign(this, { helper, api, onStart, onEnd, gun, tip, reload, rate: 32000, aspect: api === 'wii' ? 1.25 : 4 / 3, texture: null, canvas: null, frames: 0 });
     this._ev = []; this._ack = 0; this._run(file);
   }
   async _run(file) {
     try {
-      const r = await this.helper.post('/api/wii/open', { file });
+      const r = await this.helper.post(`/api/${this.api}/open`, { file, gun: !!this.gun });
       if (!r.ok) throw new Error(r.error || 'The Mac could not start the game');
       this.id = r.id;
       if (this._dead) return this._close();
@@ -18,12 +21,12 @@ export class DolphinInstance {
         if (this._ended) break;
         await new Promise((r) => setTimeout(r, 500 + tries * 700));
       }
-      if (!this._dead) this.onEnd?.(this._ended ? 'The game was closed on the Mac.' : 'Lost the connection to the Mac.');
+      if (!this._dead) this.onEnd?.(this._ended ? this._why || 'The game was closed on the Mac.' : 'Lost the connection to the Mac.');
     } catch (e) { if (!this._dead) this.onEnd?.(e.message); }
   }
   async _read() {
     this._abort = new AbortController();
-    const r = await fetch(`${this.helper.base}/api/wii/stream?id=${this.id}`, { signal: this._abort.signal, cache: 'no-store' });
+    const r = await fetch(`${this.helper.base}/api/${this.api}/stream?id=${this.id}`, { signal: this._abort.signal, cache: 'no-store' });
     if (!r.ok) throw Object.assign(new Error('stream ' + r.status), { gone: r.status === 404 });
     const rd = r.body.getReader(), head = new Uint8Array(5); let got = 0, body = null, at = 0;
     for (;;) {
@@ -43,7 +46,11 @@ export class DolphinInstance {
   _got(type, b) {
     if (type === 1) { this._ack = new DataView(b.buffer).getUint32(0, true); this._newest = b; this._decode(); this._flush(); }
     else if (type === 2) this._sound(b);
-    else if (type === 3 && JSON.parse(new TextDecoder().decode(b)).ended) this._ended = true;
+    else if (type === 3) {
+      const o = JSON.parse(new TextDecoder().decode(b));
+      if (o.rate) this.rate = o.rate; if (o.aspect) this.aspect = this._shape = o.aspect;
+      if (o.ended) { this._ended = true; this._why = o.error; }
+    }
   }
   async _decode() { // always the newest frame; older ones are skipped if this device is behind
     if (this._busy || !this._newest) return; this._busy = true;
@@ -59,29 +66,29 @@ export class DolphinInstance {
     if (first) { this.canvas = document.createElement('canvas'); this._ctx = this.canvas.getContext('2d', { alpha: false }); }
     const c = this.canvas;
     if (c.width !== img.width || c.height !== img.height || !this.texture) {
-      c.width = img.width; c.height = img.height; this.aspect = c.width / c.height; this.texture?.dispose();
+      c.width = img.width; c.height = img.height; this.aspect = this._shape || c.width / c.height; this.texture?.dispose();
       const t = this.texture ||= new THREE.CanvasTexture(c);
       t.colorSpace = THREE.SRGBColorSpace; t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = false;
     }
     this._ctx.drawImage(img, 0, 0); this.texture.needsUpdate = true; this.frames++;
     if (first) this.onStart?.(this);
   }
-  // ---- sound: 32 kHz stereo pieces played back to back, a moment behind so that Wi-Fi hiccups don't crackle
+  // ---- sound: stereo pieces played back to back, a moment behind so that Wi-Fi hiccups don't crackle
   _sound(b) {
-    if (!this.audio) { try { this.audio = new AudioContext({ sampleRate: 32000, latencyHint: 'interactive' }); } catch { return; } this._gain = this.audio.createGain(); this._gain.gain.value = this._vol ?? 1; this._gain.connect(this.audio.destination); this._at = 0; }
+    if (!this.audio) { try { this.audio = new AudioContext({ sampleRate: this.rate, latencyHint: 'interactive' }); } catch { return; } this._gain = this.audio.createGain(); this._gain.gain.value = this._vol ?? 1; this._gain.connect(this.audio.destination); this._at = 0; }
     const a = this.audio; if (a.state !== 'running') { a.resume().catch(() => {}); return; }
     const n = b.length >> 2; if (!n) return;
     if (this._at < a.currentTime + 0.01) this._at = a.currentTime + 0.08;
     else if (this._at > a.currentTime + 0.3) return; // too far behind: drop a piece
-    const s = new Int16Array(b.buffer, 0, n * 2), buf = a.createBuffer(2, n, 32000), l = buf.getChannelData(0), r = buf.getChannelData(1);
+    const s = new Int16Array(b.buffer, 0, n * 2), buf = a.createBuffer(2, n, this.rate), l = buf.getChannelData(0), r = buf.getChannelData(1);
     for (let i = 0; i < n; i++) { l[i] = s[i * 2] / 32768; r[i] = s[i * 2 + 1] / 32768; }
-    const src = a.createBufferSource(); src.buffer = buf; src.connect(this._gain); src.start(this._at); this._at += n / 32000;
+    const src = a.createBufferSource(); src.buffer = buf; src.connect(this._gain); src.start(this._at); this._at += n / this.rate;
   }
   // ---- aim and buttons: one request at a time, always carrying the latest aim
   async _flush() {
     if (this._sending || !this.id || this._dead) return; this._sending = true;
     const ev = this._ev; this._ev = []; const ack = this._ack;
-    try { await this.helper.post('/api/wii/input', { id: this.id, ack, ev }); } catch { /* the stream notices a lost connection */ }
+    try { await this.helper.post(`/api/${this.api}/input`, { id: this.id, ack, ev }); } catch { /* the stream notices a lost connection */ }
     this._sending = false; if (this._ev.length || this._ack > ack) this._flush();
   }
   _push(e) {
@@ -90,16 +97,17 @@ export class DolphinInstance {
     if (this._ev.length < 90) this._ev.push(e); this._flush();
   }
   aim(x, y, pull) { this._off = false; this._push(['aim', +x.toFixed(4), +y.toFixed(4)]); if (!!pull !== !!this._pull) { this._pull = !!pull; this._push(['pull', pull ? 1 : 0]); } }
-  aimOff() { if (this._off) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0]); } this._push(['off']); }
-  input(index, value, player = 0) { if (player) return; // one Wii Remote
-    this._push(['btn', index, value ? 1 : 0]); }
+  aimOff() { if (this._off) return; this._off = true; if (this._pull) { this._pull = false; this._push(['pull', 0]); } this._push(['off']);
+    if (this.reload !== null) { this.input(this.reload, 1); setTimeout(() => this.input(this.reload, 0), 120); } }
+  input(index, value, player = 0) { if (this._dead || index > 15 || (player && this.api === 'wii')) return; // one Wii Remote
+    this._push(['btn', index, value ? 1 : 0, player]); }
   reset() {} saveState() {} loadState() {}
-  flush() { return Promise.resolve(); } // Dolphin saves on the Mac
+  flush() { return Promise.resolve(); } // the Mac keeps its saves
   updateAspect() { return this.aspect; }
   setGamepad() {} setActive(on) { if (on) this.resumeAudio(); }
   resumeAudio() { this.audio?.resume().catch(() => {}); }
   setVolume(v) { this._vol = v; if (this._gain) this._gain.gain.value = v; }
   pause() {}
-  _close() { if (this.id) this.helper.post('/api/wii/close', { id: this.id }).catch(() => {}); }
+  _close() { if (this.id) this.helper.post(`/api/${this.api}/close`, { id: this.id }).catch(() => {}); }
   destroy() { this._dead = true; this._abort?.abort(); this._close(); this.texture?.dispose(); this.audio?.close().catch(() => {}); }
 }

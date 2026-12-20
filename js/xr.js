@@ -43,7 +43,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
 
   // ---------------------------------------------------------------- reference-space rig
   const _q = new THREE.Quaternion(), _qi = new THREE.Quaternion(), _p = new THREE.Vector3();
-  const floorY = () => (refType === 'local' ? 1.62 : 0) + (settings.vrSeated ? SEAT_LIFT : 0);
+  let seatLift = null; // sitting on furniture: how far the floor moves so your eyes are at seat height
+  const floorY = () => seatLift !== null ? seatLift : (refType === 'local' ? 1.62 : 0) + (settings.vrSeated ? SEAT_LIFT : 0);
   function applyRig() {
     if (!baseRef) return;
     rig.pos.y = floorY();
@@ -190,12 +191,13 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       updateFollow(h);
     } else {
       h.follow = null;
-      if (pending?.near) h.grip.attach(g);
+      if (pending?.near && item.kind !== 'remote') h.grip.attach(g);
       else {
         h.grip.add(g);
         const k = item.kind, hh = k === 'console';
         g.position.set(0, k === 'record' ? 0.0 : hh ? 0.03 : k === 'pad' ? -0.01 : -0.02, k === 'record' ? -0.17 : k === 'sleeve' ? -0.14 : hh ? -0.09 : k === 'plug' ? -0.03 : -0.05);
         g.rotation.set(k === 'record' ? Math.PI / 2 : k === 'sleeve' ? 0.2 : hh ? -0.35 : 0, 0, 0);
+        if (k === 'remote') { h.ctrl.updateMatrixWorld(true); g.quaternion.copy(h.grip.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(h.ctrl.getWorldQuaternion(_q)); g.position.set(0, 0, -0.03); } // points where the hand points
       }
     }
     h.grabPos.copy(centerOf(item));
@@ -347,7 +349,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     const heldGun = hands.find((h) => h.holding?.kind === 'gun') || null;
     const seated = sit?.kind === 'play' && !!sit.console?.emu?.gun;
     if (seated && !heldGun) for (const h of hands) if (h.src && down(h, 'trigger') && !onPanel(h)) gunSide = h.hand || gunSide; // the hand that shoots has the gun
-    const h = heldGun || (seated ? handBy(gunSide) || hands.find((x) => x.src) : null);
+    const free = (x) => (x && x.holding?.kind !== 'remote' ? x : null); // the remote keeps its hand
+    const h = heldGun || (seated ? free(handBy(gunSide)) || hands.find((x) => x.src && free(x)) : null);
     if (prop) prop.group.visible = !!h && !heldGun;
     for (const x of hands) if (x.model) x.model.visible = x !== h;
     if (!h) { api.releaseGun(); return null; }
@@ -479,10 +482,11 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const saved = sitState ? sitState.saved : { yaw: rig.yaw, pos: rig.pos.clone() };
       sitState = { sit: active, saved };
       for (const h of hands) if (h.holding && h.holding.kind === 'pad') h.holding = null;
-      sitTeleport(active);
+      if (!api.getSeat()) sitTeleport(active); // on the couch you stay on the couch
       bothGripT = 0;
     } else if (!active && sitState) {
-      rig.yaw = sitState.saved.yaw; rig.pos.copy(sitState.saved.pos); applyRig();
+      if (!api.getSeat()) { rig.yaw = sitState.saved.yaw; rig.pos.copy(sitState.saved.pos); applyRig(); }
+      standArmed = false; // the stick that ended the game doesn't also get you off the couch
       sitState = null; padRelease();
     }
   }
@@ -509,6 +513,31 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         grab(h, disc && isUnder(h.ray.hit.object, disc) ? con.cart : con, false); // pointing at a disc in a tray takes the disc
       }
     }
+  }
+
+  // ---------------------------------------------------------------- the TV remote
+  // In your hand, its trigger and buttons belong to the remote, also while you sit, watch or play.
+  function remoteKeys() {
+    for (const h of hands) {
+      if (h.holding?.kind !== 'remote') { h.rem = null; continue; }
+      const was = h.rem || { trigger: true, a: true, b: true }, now = { trigger: !!h.btn.trigger, a: !!h.btn.a, b: !!h.btn.b }; // (what was already down when you took it doesn't count)
+      h.rem = now; if (onPanel(h)) continue; // a menu click
+      const A = api.actionsFor(null);
+      if (now.trigger && !was.trigger) runAction(A.click, h);
+      if (now.a && !was.a) runAction(A.e, h);
+      if (now.b && !was.b) runAction(A.g, h);
+      h.btn.trigger = h.btn.a = h.btn.b = false;
+    }
+  }
+  const pointing = (item) => { const h = hands.find((x) => x.holding === item); return h ? rayOf(h) : null; };
+
+  // ---------------------------------------------------------------- sitting on furniture
+  let seatNow = null, standArmed = false, walkArmed = true; // the push that gets you up doesn't also walk you off
+  function syncSeat() {
+    const s = api.getSeat(); if (s === seatNow) return;
+    const was = seatNow; seatNow = s;
+    if (s) { seatLift = s.eye.y - headBase.y; standArmed = false; placeHead(s.eye.x, s.eye.z, s.yaw); hideArc(); }
+    else { seatLift = null; if (was) placeHead(was.stand.x, was.stand.z); else applyRig(); }
   }
 
   // ---------------------------------------------------------------- typing on a web TV
@@ -559,6 +588,8 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     if (api.isBlowing()) { const L = handBy('left'), R = handBy('right'); api.keys.KeyB = !!(L?.btn.b || R?.btn.b); blowKey = true; }
     else if (blowKey) { api.keys.KeyB = false; blowKey = false; }
 
+    remoteKeys();
+    syncSeat();
     syncSit();
     const sit = sitState?.sit || null;
     const pw = api.playingWith();
@@ -660,7 +691,9 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       // ---------- locomotion
       if (L && !(menuOpen && menu.isHovering?.(L.index))) { // a stick on a hand pointing at the menu scrolls it instead
         const [x, y] = L.axes, mag = Math.hypot(x, y);
-        if (mag > 0.15) {
+        if (seatNow) { if (mag < 0.3) standArmed = true; else if (mag > 0.7 && standArmed) { api.standUp(); syncSeat(); walkArmed = false; pulse(L.src, 0.3, 20); } }
+        else if (!walkArmed) { if (mag < 0.3) walkArmed = true; }
+        else if (mag > 0.15) {
           const yaw = settings.vrMoveDir === 'hand' ? yawOfQuat(L.ctrl.getWorldQuaternion(_q)) : yawOfQuat(camera.quaternion);
           const s = MOVE_SPEED * Math.min(1, (mag - 0.15) / 0.85) * dt / mag;
           const fx = -Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
@@ -680,7 +713,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
         if (!arcHand && !tvHand && !stickScaled && Math.abs(y) > 0.6 && Math.abs(y) > Math.abs(x)) arcHand = R;
         if (arcHand && Math.hypot(x, y) >= 0.3) updateArc(R);
         else if (arcHand) { // stick released: go
-          if (arcHit) { placeHead(arcHit.x, arcHit.z); pulse(R.src, 0.3, 20); }
+          if (arcHit) { if (seatNow) { const to = arcHit.clone(); api.standUp(); syncSeat(); arcHit.copy(to); } placeHead(arcHit.x, arcHit.z); pulse(R.src, 0.3, 20); }
           hideArc(); snapArmed = false;
         } else {
           if (settings.vrTurn === 'smooth') { if (Math.abs(x) > 0.2) turn(-x * SMOOTH_TURN * dt); }
@@ -707,7 +740,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       if (h.holding) { updateFollow(h); h.grip.updateMatrixWorld(true); }
       const menuHover = onPanel(h);
       // laser: only when it points at something to grab or press, and nothing is in reach
-      if (!menuHover && !pw && h.ray?.item && !h.near && !touch && !h.holding) {
+      if (!menuHover && !pw && (h.ray?.item || h.ray?.seat) && !h.near && !touch && !h.holding) {
         const A = sit?.kind === 'play' ? {} : triggerActions(h); // while playing the trigger is a game button
         h.laser.material.color.setHex(A.click?.[1] ? 0xffb000 : 0x37c6ff);
         const pos = h.laser.geometry.attributes.position;
@@ -753,7 +786,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       const h = [R, L].find((x) => x && (x.holding || x.near?.item || x.target?.item)), lines = describe(h);
       if (lines) hint = [{ lines, h }];
     } else if (sit?.kind === 'browse') hint = [{ lines: ['Browsing', 'Trigger click · right stick scroll · X keyboard', 'A back · B stand up'], h: R || L }];
-    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), 'Hold both grips to stand up'] : ['Watching', 'Right stick ←/→ channel · B stand up', 'A pause · X next episode'], h: R || L }];
+    else if (sit) hint = [{ lines: sit.kind === 'play' ? [`Playing ${sit.console?.cart?.game.name || ''}`, sit.console?.emu?.tip || (sit.console?.emu?.gun ? 'Aim and pull the trigger · right stick click: Start' : 'A B X Y · triggers L/R · stick clicks Sel/Start'), seatNow ? 'Hold both grips to stop playing' : 'Hold both grips to stand up'] : ['Watching', `Right stick ←/→ channel · B ${seatNow ? 'stop watching' : 'stand up'}`, 'A pause · X next episode'], h: R || L }];
     else if (api.isBlowing()) hint = [{ lines: ['Blowing in the cartridge…', 'Hold B / Y (or blow into the mic)'], h: hands.find((x) => x.holding) || R }];
     else {
       for (const h of [R, L]) {
@@ -773,6 +806,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
   function describe(h) {
     if (h.holding) {
       const it = h.holding, A = api.actionsFor(h.target), lines = [A.title || nameOf(it)];
+      if (it.kind === 'remote') return [A.title, `Trigger: channel up · ${h.hand === 'left' ? 'X' : 'A'}: channel down · ${h.hand === 'left' ? 'Y' : 'B'}: ${A.g[0]}`];
       const rc = receiverFor(it, SLOT_RELEASE);
       const acts = [];
       if (it.kind === 'tv' && !sitState) acts.push(`Right stick ↑/↓: size ${Math.round(it.scale * 100)}%`);
@@ -784,6 +818,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
       return lines;
     }
     const near = h.near?.item, t = h.target;
+    if (!near && !t?.item && t?.seat && !sitState) { const A = triggerActions(h); return A.click ? [A.title, 'Trigger: ' + A.click[0]] : null; }
     if (!near && !t?.item) return null;
     const it = near || t.item;
     const A = triggerActions(h), Ae = eAction(h);
@@ -859,7 +894,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
     }
   }
   renderer.xr.addEventListener('sessionstart', async () => {
-    on = true; xrFrames = 0; placed = false; sitState = null; wasPlaying = null;
+    on = true; xrFrames = 0; placed = false; sitState = null; wasPlaying = null; seatNow = null; seatLift = null; walkArmed = true;
     renderer.xr.setReferenceSpace(null); // forget a previous session's offset space
     baseRef = renderer.xr.getReferenceSpace();
     api.onSessionStart();
@@ -919,7 +954,7 @@ export function setupXR({ renderer, scene, camera, settings, saveSettings, api, 
 
   return {
     get on() { return on; },
-    get target() { return target; },
+    get target() { return target; }, pointing,
     update, attach, drop: (item) => drop(item), boot, enter, webFocus,
     libraryReady: () => { libKnown = true; libStatus(); },
     exit: () => session?.end(),

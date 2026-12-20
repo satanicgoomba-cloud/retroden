@@ -30,10 +30,11 @@ export function companions(id) {
   if (i?.[1]) { also.push(i[1]); const p = info(i[1]); if (p?.[2] && p[2] !== i[2]) also.push(p[2]); }
   return { need, also };
 }
+/** Not in the browser's emulator yet: the Mac runs it instead (helper/arcade.js). */
+export const needsMac = (id) => newer.has(id);
 /** { stop } when a game can't run, { warn } when a file it needs isn't there. `zips`: what's in the Arcade folder. */
 export function problem(id, zips) {
   if (!list) return {};
-  if (newer.has(id)) return { stop: `${title(id)} needs a newer arcade emulator than the one RetroDen has.` };
   if (!info(id)) return { stop: `The arcade emulator doesn't know “${id}.zip”. The zip needs its FBNeo name, for example ptblank.zip.` };
   const miss = companions(id).need.filter((b) => !zips.has(b));
   return miss.length ? { warn: `If ${title(id).replace(/\s*[([].*$/, '')} doesn't start, put ${miss.map((b) => b + '.zip').join(' and ')} in your Arcade folder too.` } : {};
@@ -42,7 +43,7 @@ export function problem(id, zips) {
 // Light gun games, by the original's name. `reload`: pointing off the screen presses the game's reload button.
 const GUNS = new Set(('ptblank ptblank2 ptblank3 lethalen term2 alien3 jpark opwolf opwolf3 othunder spacegun zombraid bbusters sgunner sgunner2 rchase revx '
   + 'mechatt lordgun dragngun undrfire gunbustr bang hotd vcop vcop2 timecris nycaptor trophyh turkhunt crossbow cheyenne combat cracksht claypign chiller hitnmiss whodunit showdown').split(' '));
-const RELOAD = new Set(['lethalen']);
+const RELOAD = new Set(['lethalen', 'hotd', 'vcop', 'vcop2']);
 export function arcadeGun(id) {
   const root = info(id)?.[1] || id;
   return GUNS.has(id) || GUNS.has(root) ? { gun: 'arcade', core: 'arcade', pad: false, reload: RELOAD.has(root) } : null;

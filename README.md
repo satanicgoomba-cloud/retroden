@@ -58,5 +58,13 @@ Games that used a light gun are found by name (`js/lightgun.js`). Start one from
 
 Wii light gun games run in Dolphin on the Mac (`helper/wii.js`) and are streamed to the TV in the room; nothing has to be allowed in macOS. Needs Dolphin and ffmpeg. Settings and saves are kept in `~/.retroden/wii`, apart from your own Dolphin.
 
+Arcade games the browser's emulator doesn't have yet (Sega Model 2 such as The House of the Dead, some Namco boards) run on the Mac in RetroArch's FBNeo core (`helper/arcade.js`) and are streamed the same way. Needs the FBNeo core in RetroArch (Online Updater → Core Downloader → Arcade (FinalBurn Neo)) and Apple's command line tools; the helper builds a small windowless player from `helper/arcade-host.c` the first time. Zips keep their FBNeo names: the first release of The House of the Dead is `hotdo.zip`, Revision A is `hotd.zip`. Left stick click: coin, right stick click: Start, point off the screen: reload. Arcade games play on a cabinet or on the arcade box plugged into a TV.
+
+## Sitting down and the TV remote
+
+Point at a sofa, chair or bean bag and pull the trigger (click) to sit there. From the seat you can reach things across the room, play, watch and use the remote; push the left stick (WASD) to stand up. Holding both grips ends the game but leaves you seated.
+
+The remote lies on the coffee table. Point it at a TV: trigger = channel up, A/X = channel down, B/Y = TV on/off. On a monitor: click, E and G; Q puts it back.
+
 ## Bluetooth controllers
 Pair a controller with the headset (or computer) and press a button. The first one is player 1, the next player 2. In light gun games the stick aims, the right trigger shoots and the left trigger points away (reload). Hold Select + Start to stand up.

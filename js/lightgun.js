@@ -13,7 +13,7 @@ const GAMES = {
   wii: ['wii', /^(house of the dead|ghost squad|link s crossbow|resident evil the (umbrella|darkside)|dead space extraction|gunblade|big buck|wild west guns|target terror|attack of the movies|nerf n strike)\b/],
 };
 const plain = (name) => name.toLowerCase().replace(/\s*[([].*$/, '').replace(/^the /, '').replace(/, the$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
-/** null, or { gun, core, pad }. Gun 'wii': the Mac runs it in Dolphin and streams it (js/dolphin.js). */
+/** null, or { gun, core, pad }. Gun 'wii': the Mac runs it in Dolphin and streams it (js/streamed.js). */
 export function gunFor(system, name) {
   const g = GAMES[system]; if (!g || /\(joypad\)|\bbios\b/i.test(name)) return null;
   const n = plain(name), pad = !!g[2]?.test(n);

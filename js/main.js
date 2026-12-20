@@ -4,7 +4,7 @@ import * as M from './models.js';
 import * as HW from './hardware.js';
 import { SYSTEMS, systemForFolder, systemForExt, consoleAccepts } from './systems.js';
 import { EmuInstance, captureWindowTexture, driveEmus, tickEmus } from './emu.js';
-import { DolphinInstance } from './dolphin.js';
+import { StreamedGame } from './streamed.js';
 import { createGamepads } from './gamepads.js';
 import * as SP from './spotify.js';
 import { IA_PRESETS, resolveSources, forgetSource, liveSlot, fmtTime } from './live.js';
@@ -13,6 +13,8 @@ import * as GD from './gdrive.js';
 import { createShelf, spineMesh } from './shelf.js';
 import * as LG from './lightgun.js';
 import * as ARC from './arcade.js';
+import { seats, isSeat, addSeat, seatOf, spotOn } from './seats.js';
+import { makeRemote } from './remote.js';
 import { layoutFor } from './layouts.js';
 import { createWebTV, playDialup, DEFAULT_BOOKMARKS, HOME as WEB_HOME } from './web.js';
 
@@ -95,7 +97,7 @@ const surfaces = [];       // static meshes you can place onto
 let rayTargets = [];
 const shelf = createShelf(scene); // the shelved library, drawn in batches (js/shelf.js)
 let shadowUntil = 0; // shadows are only redrawn for a moment after something in the room changed
-const rebuildTargets = () => { rayTargets = [...surfaces, ...items.filter((i) => i.group.parent && !i.held && !shelf.isParked(i)).map((i) => i.group)]; shadowUntil = performance.now() + 1200; };
+const rebuildTargets = () => { rayTargets = [...surfaces, ...seats.map((s) => s.obj).filter((o) => !surfaces.includes(o)), ...items.filter((i) => i.group.parent && !i.held && !shelf.isParked(i)).map((i) => i.group)]; shadowUntil = performance.now() + 1200; };
 let dirty = false; const markDirty = () => { dirty = true; };
 
 function addStatic(obj, placeable = true) { scene.add(obj); if (placeable) surfaces.push(obj); return obj; }
@@ -152,7 +154,7 @@ async function buildRoom() {
   // where hidden furniture would have been: things saved on top of it get put down on whatever is there now
   hiddenTops = [hide.has('couch') && [-1.15, 1.15, 1.25, 2.25], hide.has('coffeeTable') && [-0.6, 0.6, 0.22, 0.88]].filter(Boolean);
   if (L !== layoutFor(null)) hiddenTops = []; // (only the classic plan has them there)
-  if (L.couch && !hide.has('couch')) addStatic(at(M.makeCouch(), L.couch[0], 0, L.couch[1], rad(L.couch[2])));
+  if (L.couch && !hide.has('couch')) addSeat(addStatic(at(M.makeCouch(), L.couch[0], 0, L.couch[1], rad(L.couch[2]))), 'Couch', rad(L.couch[2] + 180));
   if (L.coffee && !hide.has('coffeeTable')) addStatic(at(M.makeTable(1.1, 0.42, 0.55, 'coffee', '#4a2e18'), L.coffee[0], 0, L.coffee[1], rad(L.coffee[2])));
   for (const [x, z, r, w, h, d, c] of L.tables) addStatic(at(M.makeTable(w, h, d, 'table' + c, c), x, 0, z, rad(r)));
   if (L.lamp && !hide.has('lamp')) { const lamp = M.makeLamp(); at(lamp, L.lamp[0], 0, L.lamp[1]); scene.add(lamp); }
@@ -217,6 +219,7 @@ async function buildRoomStyle(style) {
       l.castShadow = false; l.position.set(0, L.y ?? (bb.max.y - bb.min.y) * 0.6, 0); g.add(l);
     }
     if (d.surface) addStatic(g); else scene.add(g);
+    if (isSeat(name(d0.model))) addSeat(g, name(d0.model).replace(/^\d+s-/, '').replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()), deg(+d.rotation || 0)); // models face +z
   }
   for (const p0 of style.posters || []) {
     const move = L.decorPosters?.[name(p0.image)], p = move ? { ...p0, position: move.slice(0, 3), rotation: move[3] } : p0;
@@ -320,9 +323,9 @@ function setTVSource(tv, src, opts = {}) {
   }
   markDirty();
 }
-function cycleChannel(tv, dir) {
-  const list = tvSources(tv);
-  let i = list.indexOf(tv.source === 'av' ? 'av:0' : tv.source); if (i < 0) i = 1;
+function cycleChannel(tv, dir, skipOff = false) {
+  const list = tvSources(tv).filter((s) => !skipOff || s !== SOURCE_OFF);
+  let i = list.indexOf(tv.source === 'av' ? 'av:0' : tv.source); if (i < 0) i = skipOff ? 0 : 1;
   setTVSource(tv, list[(i + dir + list.length) % list.length]);
 }
 
@@ -490,6 +493,12 @@ function autoPlug(con, maxDist = 3) {
   const tv = freeTVNear(con, maxDist);
   if (tv) plugIn(con, tv);
 }
+function plugAnywhere(con, replace) { // the room's main TV first; replace: take over the input of a console that's switched off
+  if (!con.plugItem || con.plug || con.plugItem.held) return;
+  const p = con.group.getWorldPosition(new THREE.Vector3()), near = tvs.filter((tv) => !tv.held && tv.group.getWorldPosition(_v1).distanceTo(p) < 5.5);
+  const free = near.find((tv) => tv.inputs.some((i) => !i)); if (free) return plugIn(con, free);
+  if (replace) for (const tv of near) for (let i = tv.inputs.length - 1; i >= 0; i--) if (!tv.inputs[i].on) return plugIn(con, tv, i);
+}
 function homePads(con, force) { // controllers rest in front of their console
   const [w, , d] = con.m.size, n = con.pads.length;
   con.pads.forEach((pad, i) => {
@@ -625,7 +634,7 @@ function updateTV(tv, now, camPos) {
 // ============================================================ light guns (js/lightgun.js)
 // Aim at a TV that shows a running light gun game and pull the trigger. Sitting down to one puts the gun in your hand.
 const pads = createGamepads({
-  remote: (emu) => xr.on || emu instanceof DolphinInstance,
+  remote: (emu) => xr.on || emu instanceof StreamedGame,
   target() { // the game you're playing, or the nearest one that's running: a controller needs no hand in the room
     const con = playingWith() || (sit?.kind === 'play' && sit.console?.emu ? sit.console : null);
     if (con) return { emu: con.emu, system: con.system };
@@ -638,9 +647,11 @@ const pads = createGamepads({
   onStandUp: () => { if (sit) exitSit(); },
 });
 let padDot = null; // where a controller aims, in games that draw no crosshair
+// every screen with a game on it: the TVs, and arcade cabinets with their own (a cabinet stands in for its "tv")
+const gunScreens = () => [...tvs.filter((tv) => !tv.held).map((tv) => ({ tv, con: onConsole(tv) })), ...items.filter((i) => i.kind === 'console' && i.m.kind === 'cabinet' && i.on && !i.held).map((i) => ({ tv: i, con: i }))].filter((s) => s.con?.emu?.gun);
 function showPadAim() {
   let at_ = null, tv = null;
-  for (const t of tvs) { const e = onConsole(t)?.emu, a = e?.gun && e.gun !== 'wii' && pads.aimOf(e); if (a && !a.off) { at_ = a; tv = t; break; } }
+  for (const { tv: t, con } of gunScreens()) { const e = con.emu, a = e?.gun && e.gun !== 'wii' && pads.aimOf(e); if (a && !a.off) { at_ = a; tv = t; break; } }
   if (!at_) { if (padDot) padDot.visible = false; return; }
   const uv = { x: at_.x, y: 1 - at_.y }; // undo the curved glass and the black bars
   for (let i = 0; i < 6; i++) { const p = webTV.pagePoint(tv, uv); if (!p) { uv.x = (uv.x - 0.5) * 0.93 + 0.5; uv.y = (uv.y - 0.5) * 0.93 + 0.5; continue; } uv.x += (at_.x - p.x) * 0.8; uv.y -= (at_.y - p.y) * 0.8; }
@@ -660,8 +671,7 @@ let gunCon = null, gunPull = false, gunSpot = null; // the game being shot at; w
 function aimGun(origin, dir, pull) {
   _gray.set(origin, dir);
   let best = null;
-  for (const tv of tvs) {
-    const con = onConsole(tv); if (!con?.emu?.gun || tv.held) continue;
+  for (const { tv, con } of gunScreens()) {
     const hit = _gray.intersectObject(tv.m.screen, false)[0];
     if (hit && (!best || hit.distance < best.hit.distance)) best = { tv, con, hit };
   }
@@ -866,7 +876,7 @@ renderer.domElement.addEventListener('wheel', (e) => { if (sit?.kind === 'browse
 let consoleSeq = 0;
 function createConsole(system, key) {
   const sys = SYSTEMS[system];
-  const m = HW.makeHardware(system, sys.label);
+  const m = HW.makeHardware(key && key.endsWith(':tv') ? 'supergun' : system, sys.label); // arcade games: a cabinet, or the box that plugs into a TV
   const c = { kind: 'console', key: key || `console:${system}:${++consoleSeq}:${Date.now() % 100000}`, system, group: m.group, m, cart: null, on: false, emu: null, native: null, linkedTV: null, plug: null, pads: [], plugItem: null };
   if (m.screen) M.applyFilter(m.screen, m.kind === 'cabinet' ? 'arcade' : 'clean');
   registerItem(c);
@@ -874,7 +884,7 @@ function createConsole(system, key) {
     c.plugItem = registerItem({ kind: 'plug', key: c.key + ':av', console: c, group: HW.makePlug() });
     c.cable = new HW.Cord(scene, 0.0035);
     m.padPorts.forEach((_, i) => {
-      const ctl = HW.makeController(system, m.padType, HW.HARDWARE[system]?.color);
+      const ctl = HW.makeController(system, m.padType, HW.HARDWARE[system]?.kind === 'cabinet' ? 0x23252e : HW.HARDWARE[system]?.color);
       const pad = registerItem({ kind: 'pad', key: `${c.key}:pad${i + 1}`, console: c, index: i, group: ctl.group, cordAt: ctl.cordAt, placed: false });
       if (!ctl.wireless) pad.cord = new HW.Cord(scene, ctl.cordRadius || 0.0025, ctl.cordColor);
       c.pads.push(pad);
@@ -943,12 +953,20 @@ async function powerConsole(con, on) {
       toast('The game won’t start! Take the cartridge out and blow in it (hold it, press E).', false, 7000);
       markDirty(); return;
     }
-    if (cart.gun?.gun === 'wii' && helper.mac && g.file) { // the Mac runs it and sends the picture here
-      if (!(helper.status?.features || []).includes('wii')) { toast('Your helper is updating to support Wii light gun games. It refreshes itself within 30 minutes.', true, 8000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
-      for (const o of items) if (o !== con && o.kind === 'console' && o.emu?.gun === 'wii') await powerConsole(o, false); // one at a time
+    const api = cart.gun?.gun === 'wii' && helper.mac && g.file ? 'wii' : g.rom && ARC.needsMac(g.rom) && settings.emuMode !== 'native' ? 'arcade' : null;
+    const off = (why) => { toast(why, true, 9000); con.on = false; con.m.led.material.emissiveIntensity = 0; markDirty(); };
+    if (api) { // the Mac runs it and sends the picture here
+      const title = g.name.replace(/\s*[([].*$/, '');
+      if (!helper.mac || !g.file) return off(`${title} runs on your Mac and is sent here: it needs the RetroDen helper, and the zip in your library's Arcade folder.`);
+      if (g.ext === '7z') return off('Arcade games have to be .zip files; this one is a .7z.');
+      if (!(helper.status?.features || []).includes(api)) return off('Your helper is updating to support this game. It refreshes itself within 30 minutes; then reload the room.');
+      if (api === 'arcade') { const { warn } = ARC.problem(g.rom, arcadeZips); if (warn) toast(warn, true, 9000); }
+      for (const o of items) if (o !== con && o.kind === 'console' && o.emu instanceof StreamedGame) await powerConsole(o, false); // one at a time
       if (!con.on) return;
-      toast(`Starting ${g.name.replace(/\s*[([].*$/, '')} on the Mac…`, false, 5000);
-      const emu = con.emu = new DolphinInstance({ helper, file: g.file, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
+      toast(`Starting ${title} on the Mac…`, false, 5000);
+      const gun = cart.gun, opts = api === 'wii' ? {} : { api, gun: gun?.gun || null, reload: gun?.reload ? 8 : null,
+        tip: gun ? `Trigger shoots${gun.reload ? ' · point off the screen to reload' : ''} · left stick click: coin · right stick click: Start` : 'Left stick click: coin · right stick click: Start' };
+      const emu = con.emu = new StreamedGame({ helper, file: g.file, ...opts, onEnd: (why) => { if (con.emu === emu) { toast(why, true, 8000); powerConsole(con, false); } } });
     } else if (settings.emuMode === 'native' || sys.nativeOnly) {
       if (!g.file || !helper.mac) { toast(`${sys.label} games run in native ${sys.nativeOnly ? 'Dolphin / RetroArch' : 'RetroArch'} through the Mac helper, which isn't connected.`, true, 7000); con.on = false; con.m.led.material.emissiveIntensity = 0; return; }
       const r = await helper.post('/api/launch', { system: con.cart.system, file: g.file }).catch((e) => ({ ok: false, error: e.message }));
@@ -1351,18 +1369,45 @@ function returnOrDrop(item) {
   if (item.kind === 'cart' && item.home) return returnHome(item);
   if (item.kind === 'pad') { homePads(item.console, true); rebuildTargets(); return; }
   if (item.kind === 'plug') { dropPlug(item.console); rebuildTargets(); return; }
+  if (item.kind === 'remote' && item.home) return placeAt(item, item.home.pos, item.home.rotY);
   const p = new THREE.Vector3(camera.position.x, 0, camera.position.z);
   placeAt(item, p, yaw());
 }
+// ============================================================ TV remote (js/remote.js) and seats (js/seats.js)
+function createRemote(key) { const m = makeRemote(); return registerItem({ kind: 'remote', key, group: m.group, m, tv: null, home: null }); }
+const _rd = new THREE.Vector3(), _ro = new THREE.Vector3(), _rs = new THREE.Vector3();
+function remoteTV() { // the TV it points at (it doesn't have to be exact), else the last one, else the one you're sitting at
+  const r = xr.on ? xr.pointing(held) : null;
+  if (r) { _ro.copy(r.origin); _rd.copy(r.direction); } else { camera.getWorldPosition(_ro); camera.getWorldDirection(_rd); }
+  let best = null, ba = 0.35;
+  for (const tv of tvs) {
+    if (tv.held) continue;
+    tv.m.screen.getWorldPosition(_rs).sub(_ro); const d = _rs.length();
+    const a = Math.max(0, _rs.angleTo(_rd) - Math.atan(Math.max(tv.m.sw, tv.m.sh) * (tv.scale || 1) / 2 / d));
+    const score = a + d * 0.002; if (score < ba) { ba = score; best = tv; }
+  }
+  return best || held?.tv || sit?.tv || null;
+}
+let seated = null; // where you're sitting (spotOn), or null when you stand
+function takeSeat(seat, point) {
+  const k = (t) => { _rs.subVectors(t.group.position, seat.obj.position).setY(0); const d = _rs.length(); return (_rs.x * Math.sin(seat.front) + _rs.z * Math.cos(seat.front)) / d > 0.6 ? t.m.sw * (t.scale || 1) / (1 + d) : 0; };
+  const tv = tvs.reduce((b, t) => (k(t) > (b ? k(b) : 0) ? t : b), null); // the TV in front of it that looks biggest
+  const first = !seated;
+  seated = spotOn(seat, point, tv?.m.screen.getWorldPosition(new THREE.Vector3()));
+  if (!xr.on) { camera.position.copy(seated.eye); camera.rotation.set(0, seated.yaw, 0, 'YXZ'); }
+  if (first) toast(xr.on ? 'You’re sitting. Point at a TV to play or watch, grip picks things up from here. Push the left stick to stand up.' : 'You’re sitting. Click a TV to play or watch. Walk (W A S D) to stand up.', false, 5000);
+}
+function standUp() { const s = seated; seated = null; if (s && !xr.on) { camera.position.x = s.stand.x; camera.position.z = s.stand.z; } return s; }
 const yaw = () => { const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ'); return e.y; };
 
 // ============================================================ interaction
-const ray = new THREE.Raycaster(); ray.far = 3.6;
+const ray = new THREE.Raycaster(); const REACH = 3.6; ray.far = REACH;
 const _v1 = new THREE.Vector3(), _n = new THREE.Vector3();
 let target = null; // { item, hit, normal }
 
 function pick(origin, dir) { // screen centre, or a ray (a VR controller)
   if (origin) ray.set(origin, dir); else ray.setFromCamera(new THREE.Vector2(0, 0), camera);
+  ray.far = seated ? 7 : REACH; // from a seat you can reach things across the room
   const hits = ray.intersectObjects(rayTargets, true), sh = shelf.raycast(ray.ray, ray.far);
   for (const h of hits) {
     if (!h.object.visible || h.object.name === 'glass') continue;
@@ -1371,7 +1416,7 @@ function pick(origin, dir) { // screen centre, or a ray (a VR controller)
     if (item && item.held) continue;
     if (sh && sh.distance < h.distance) return shelfTarget(sh);
     const normal = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3(0, 1, 0);
-    return { item, hit: h, normal, part: h.object.name };
+    return { item, hit: h, normal, part: h.object.name, seat: item ? null : seatOf(h.object) };
   }
   return sh ? shelfTarget(sh) : null;
 }
@@ -1408,6 +1453,16 @@ function actionsFor(t) {
       A.q = ['Put down (F)', () => returnOrDrop(held)];
       return A;
     }
+    if (held.kind === 'remote') {
+      const tv = remoteTV();
+      A.title = 'TV remote' + (tv ? ` · ${tv.m.name} · ${sourceLabel(tv.source)}` : ' · point it at a TV');
+      const press = (f) => () => { if (tv) { held.m.led.material.emissiveIntensity = 3; clearTimeout(held.blink); const m = held.m; held.blink = setTimeout(() => { m.led.material.emissiveIntensity = 0; }, 160); held.tv = lastTV = tv; f(tv); } };
+      const step = (d) => press((x) => (x.source === SOURCE_OFF ? setTVSource(x, x.resume || SOURCE_AV) : cycleChannel(x, d, true)));
+      A.click = ['Channel up', step(1)]; A.e = ['Channel down', step(-1)];
+      A.g = [tv && tv.source === SOURCE_OFF ? 'TV on' : 'TV off', press((x) => setTVSource(x, x.source === SOURCE_OFF ? x.resume || SOURCE_AV : SOURCE_OFF))];
+      A.q = ['Put back on the table', () => returnOrDrop(held)];
+      return A;
+    }
     if (held.kind === 'pad') {
       const con = held.console;
       A.title = `${con.m.name} · controller ${held.index + 1}` + (playingWith() ? ` · playing ${con.cart.game.name}` : con.on ? '' : ' · console is off');
@@ -1426,7 +1481,11 @@ function actionsFor(t) {
     A.q = [held.kind === 'cart' && held.home ? 'Put back on shelf' : 'Drop', () => returnOrDrop(held)];
     return A;
   }
-  if (!it) return A;
+  if (!it) {
+    if (t?.seat && seated?.seat !== t.seat) { A.title = t.seat.name; A.e = A.click = ['Sit here', () => takeSeat(t.seat, t.hit.point)]; }
+    return A;
+  }
+  if (it.kind === 'remote') { A.title = 'TV remote'; A.click = ['Pick up remote', () => hold(it)]; return A; }
   if (it.kind === 'cart') {
     if (it.inConsole) { A.click = [(it.inConsole.m.slotType === 'case' ? 'Pick up ' : 'Eject ') + it.game.name, () => ejectCart(it.inConsole)]; A.e = [it.inConsole.on ? 'Power off' : 'Power on', () => powerConsole(it.inConsole, !it.inConsole.on)]; }
     else A.click = ['Pick up ' + it.game.name, () => { if (!it.labelState) loadLabel(it); hold(it); }];
@@ -1444,7 +1503,7 @@ function actionsFor(t) {
     else if (t.part === 'reset') A.click = ['Reset', () => resetConsole(it)];
     else if (kind === 'handheld') A.click = [it.on ? 'Pick up and play' : 'Pick up', () => hold(it)];
     else if (kind === 'cabinet') A.click = it.on ? ['Play', () => enterSit(it, 'play')] : power;
-    else A.click = it.on && it.plug ? ['Sit and play', () => enterSit(it.plug.tv, 'play')] : !it.on ? power : null;
+    else A.click = it.on && it.plug ? [seated ? 'Play' : 'Sit and play', () => enterSit(it.plug.tv, 'play')] : !it.on ? power : null;
     A.g = ['Move ' + (kind === 'handheld' ? 'handheld' : kind === 'cabinet' ? 'cabinet' : 'console'), () => hold(it)];
     A.title = name + (kind !== 'console' ? '' : it.plug ? ` → ${it.plug.tv.m.name} AV ${it.plug.input + 1}` : ' · not plugged in');
   } else if (it.kind === 'plug') {
@@ -1474,8 +1533,8 @@ function actionsFor(t) {
     lastTV = it;
     A.title = it.m.name + ' · ' + sourceLabel(it.source) + ((it.source.startsWith('ch:') || it.source.startsWith('show:')) && it.nowPlaying && !it.waiting ? ' · ' + it.nowPlaying : '');
     const con = onConsole(it);
-    if (isAV(it.source) && con) A.e = A.click = ['Sit and play ' + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
-    else if (it.source !== SOURCE_OFF) A.e = A.click = ['Sit and watch', () => enterSit(it, 'watch')];
+    if (isAV(it.source) && con) A.e = A.click = [(seated ? 'Play ' : 'Sit and play ') + (con.cart?.game.name || ''), () => enterSit(it, 'play')];
+    else if (it.source !== SOURCE_OFF) A.e = A.click = [seated ? 'Watch' : 'Sit and watch', () => enterSit(it, 'watch')];
     else A.e = A.click = ['Turn on', () => setTVSource(it, it.resume || SOURCE_AV)];
     A.ch = true;
     A.g = ['Move TV', () => hold(it)];
@@ -1533,6 +1592,8 @@ function enterSit(tv, kind) {
   const look = new THREE.Matrix4().lookAt(to, center, new THREE.Vector3(0, 1, 0));
   const q = new THREE.Quaternion().setFromRotationMatrix(look);
   const con = tv.kind === 'console' ? tv : onConsole(tv);
+  if (seated && tv.kind === 'console') standUp(); // cabinets and handhelds aren't played from the couch
+  else if (seated && !xr.on) { to.copy(seated.eye); q.setFromRotationMatrix(look.lookAt(to, center, new THREE.Vector3(0, 1, 0))); } // stay on the couch
   sit = { tv, kind, console: kind === 'play' ? con : null, from: camera.position.clone(), fromQ: camera.quaternion.clone(), to, toQ: q, t: 0 };
   controls.unlock();
   if (kind === 'play' && con?.emu) { con.emu.setGamepad(true); con.emu.setActive(true); }
@@ -1540,7 +1601,7 @@ function enterSit(tv, kind) {
   const hud = $('#sit-hud'); hud.hidden = false;
   if (kind === 'browse') { hud.textContent = 'Browsing on the TV · your mouse and keyboard go to the page · Esc to stand up'; renderWebBar(); webTV.refreshState(tv); return; }
   hud.textContent = kind === 'play'
-    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · ${con?.emu?.gun === 'wii' ? 'point off the screen to reload' : 'F2 save state · F4 load'} · Esc / F1 / Select+Start to stand up`
+    ? `Playing ${con?.cart?.game.name || ''} · ${con?.emu?.gun ? 'mouse aims, click shoots · ' : ''}keyboard or gamepad · ${con?.emu instanceof StreamedGame ? (con.emu.gun ? 'point off the screen to reload' + (con.emu.api === 'arcade' ? ' · Backspace: coin · Enter: start' : '') : 'Backspace: coin · Enter: start') : 'F2 save state · F4 load'} · Esc / F1 / Select+Start to stand up`
     : tv.source.startsWith('show:') ? `Watching ${sourceLabel(tv.source)} · Space pause · ←/→ seek · N/P next/prev episode · Esc stand up` : `Watching ${sourceLabel(tv.source)} · ↑/↓ or [ ] flip channels · Esc stand up`;
 }
 function exitSit() {
@@ -1633,6 +1694,10 @@ const vel = new THREE.Vector3();
 function move(dt) {
   if (!controls.isLocked || sit) return;
   if (playingWith()) { vel.set(0, 0, 0); return; }
+  if (seated) { // look around; walking gets you up
+    if (!['KeyW', 'KeyA', 'KeyS', 'KeyD'].some((k) => keys[k])) return;
+    standUp();
+  }
   const speed = keys.ShiftLeft || keys.ShiftRight ? 4.2 : 2.2;
   const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
   vel.lerp(new THREE.Vector3(r, 0, f).normalize().multiplyScalar(speed), Math.min(1, dt * 10));
@@ -1693,6 +1758,9 @@ async function loadState() { // newest of the helper's copy and this browser's
 }
 
 // ============================================================ default layout
+// the coffee table, seen from the seat in front of it: which way that side faces, and a spot on it (right, towards you)
+const coffeeTurn = () => { const a = rad(L.coffee[2]), s = seats[0]?.obj.position; return s && (s.x - L.coffee[0]) * Math.sin(a) + (s.z - L.coffee[1]) * Math.cos(a) < 0 ? a + Math.PI : a; };
+const onCoffee = (r, f) => { const a = coffeeTurn(); return [L.coffee[0] + Math.cos(a) * r + Math.sin(a) * f, L.coffee[1] - Math.sin(a) * r + Math.cos(a) * f]; };
 async function buildWorld() {
   scene.updateMatrixWorld(true); // furniture positions, for placing controllers and plugs
   const state = await loadState();
@@ -1723,6 +1791,11 @@ async function buildWorld() {
     spots.forEach(([x, y, z, r], i) => { const g = createGun('gun:' + (i + 1)); at(g.group, x, groundAt(_v1.set(x, y, z)), z, rad(r)); });
   }
 
+  { // the TV remote, on the coffee table
+    const [x, z, t] = L.remote ? [L.remote[0], L.remote[1], rad(L.remote[2])] : [...onCoffee(0.36, 0.1), coffeeTurn() + 0.3], p = new THREE.Vector3(x, 0.42, z);
+    const r = createRemote('remote:1'); p.y = groundAt(p); at(r.group, p.x, p.y, p.z, t); r.home = { pos: p, rotY: t };
+  }
+
   // consoles: one per system you own (most games first), next to the TVs
   const counts = {};
   for (const c of games) if (!inRange() || c.gun) counts[c.system] = (counts[c.system] || 0) + 1;
@@ -1733,14 +1806,15 @@ async function buildWorld() {
   const kindOf = (s) => HW.HARDWARE[s]?.kind || 'console';
   let ci = 0, hi = 0, oi = 0, ai = 0;
   const takenPos = (state?.items || []).filter((o) => o.kind === 'console' && o.pos).map((o) => o.pos);
-  for (const system of sysOrder) {
-    const kind = kindOf(system), fresh = !saved.has(`console:${system}:default`);
+  const wanted = sysOrder.flatMap((s) => (s === 'arcade' ? [[s, `console:${s}:tv`], [s, `console:${s}:default`]] : [[s, `console:${s}:default`]])); // arcade: a box for a TV and a cabinet
+  for (const [system, key] of wanted) {
+    const kind = key.endsWith(':tv') ? 'console' : kindOf(system), fresh = !saved.has(key);
     // a new console skips spots saved consoles occupy; if every spot is taken it still gets the first one it skipped
     const pick = (next) => { let s, first; do { s = next(); first = first || s; } while (s && fresh && takenPos.some((p) => Math.hypot(p[0] - s[0], p[2] - s[2]) < 0.4)); return s || first; };
-    const spot = kind === 'handheld' ? pick(() => (hi < 5 ? extraSpots[hi++] : extraSpots[5 + oi++])) : kind === 'cabinet' ? (([x, z, r]) => [x, 0, z, rad(r)])(L.cabinets[ai % L.cabinets.length]) : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + oi++]));
+    const spot = kind === 'handheld' ? pick(() => (hi < 5 ? extraSpots[hi++] : extraSpots[5 + oi++])) : key.endsWith(':tv') && ci >= CONSOLE_SPOTS.length ? [onCoffee(-0.36, 0)[0], 0.42, onCoffee(-0.36, 0)[1], coffeeTurn()] : kind === 'cabinet' && !L.cabinets.length ? null : kind === 'cabinet' ? (([x, z, r]) => [x, 0, z, rad(r)])(L.cabinets[ai % L.cabinets.length]) : pick(() => (ci < CONSOLE_SPOTS.length ? CONSOLE_SPOTS[ci++] : extraSpots[5 + oi++]));
     if (kind === 'cabinet') ai++;
     if (!spot) continue;
-    const con = createConsole(system, `console:${system}:default`);
+    const con = createConsole(system, key);
     at(con.group, spot[0], groundAt(_v1.set(spot[0], spot[1], spot[2])), spot[2], spot[3]); // sit on whatever is really there
     con.group.updateMatrixWorld(true);
     if (con.plugItem) { dropPlug(con); homePads(con, true); }
@@ -1783,7 +1857,7 @@ async function buildWorld() {
   for (const con of items.filter((i) => i.kind === 'console' && i.plugItem)) {
     const o = saved.get(con.key);
     if (o && o.plug) { const tv = tvs.find((x) => x.key === o.plug.tv); if (tv && tv.inputs[o.plug.input] === null) plugIn(con, tv, o.plug.input); else autoPlug(con); }
-    else if (!o || o.plug === undefined) autoPlug(con);
+    else if (!o || o.plug === undefined) con.key.endsWith(':tv') ? plugAnywhere(con) : autoPlug(con);
     // a controller the saved room doesn't know (e.g. a package added ports): lay them all out again so they don't overlap
     if (o) { homePads(con, con.pads.some((p) => !saved.has(p.key))); if (!con.plug && !saved.has(con.plugItem.key)) dropPlug(con); }
   }
@@ -1892,7 +1966,8 @@ $('#lib-search').oninput = renderLibrary; $('#lib-system').onchange = renderLibr
 
 async function quickPlay(cart, wantGun = false) {
   const ok = (i) => i.kind === 'console' && consoleAccepts(i.system, cart.system);
-  let con = items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
+  const big = cart.gun || seated; // arcade: gun games, and anything you play from the couch, go on a TV; the rest on the cabinet
+  let con = items.find((i) => ok(i) && (i.m.kind === 'cabinet' ? !big : i.plug || i.m.kind !== 'console')) || items.find((i) => ok(i) && (i.plug || i.m.kind !== 'console')) || items.find(ok);
   if (!con) {
     con = createConsole(cart.system);
     const p = camera.position.clone().add(new THREE.Vector3(0, 0, -0.8).applyQuaternion(camera.quaternion)); p.y = groundAt(p);
@@ -1903,6 +1978,7 @@ async function quickPlay(cart, wantGun = false) {
   cart.group.visible = true; loadLabel(cart);
   if (con.cart !== cart || (wantGun && con.emu && !con.emu.gun && cart.gun)) { if (con.on) await powerConsole(con, false); if (con.cart !== cart) insertCart(con, cart); }
   con.wantGun = wantGun;
+  if (con.m.kind === 'console') plugAnywhere(con, true);
   $('#menu').hidden = true;
   const go = () => {
     if (con.m.kind === 'handheld' || con.m.kind === 'cabinet') enterSit(con, 'play');
@@ -2255,7 +2331,7 @@ const xr = setupXR({
   api: {
     room: () => room, surfaces, items, tvs, turntable: () => turntable, keys,
     isParked: (it) => shelf.isParked(it),
-    pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, playingWith, setTVScale,
+    pick, actionsFor, actionsFree, getHeld: () => held, getSit: () => sit, getSeat: () => seated, standUp, playingWith, setTVScale,
     aimGun, releaseGun, makeGun: () => { const m = LG.makeLightGun(); LG.poseGun(m, true); return m; },
     webSend: (tv, ev) => webTV.send(tv, ev), webNav: (tv, action, url) => webTV.nav(tv, action, url),
     webHit: (tv, origin, dir) => { _wray.set(origin, dir); const hit = _wray.intersectObject(tv.m.screen, false)[0]; const page = hit && webTV.hitToPage(tv, hit); return page ? { point: hit.point, page } : null; },
@@ -2266,13 +2342,14 @@ const xr = setupXR({
     toast, setToastHook: (fn) => { toastHook = fn; },
     unlockAudio: () => { userInteracted = true; ensureAudio(); },
     onSessionStart: () => {
+      seated = null;
       userInteracted = true; ensureAudio();
       applyLite(true); driveEmus(true);
       if (controls.isLocked) controls.unlock();
       $('#start').hidden = true; $('#menu').hidden = true;
       for (const c of items) if (c.kind === 'console' && c.emu) c.emu.resumeAudio();
     },
-    onSessionEnd: () => { driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
+    onSessionEnd: () => { seated = null; driveEmus(false); applyLite(/OculusBrowser|Quest/i.test(navigator.userAgent)); if (!sit) showStart(true); },
   },
   menuData: {
     games: () => games,
@@ -2448,5 +2525,5 @@ function bindDrive() {
   if (SP.isLoggedIn()) SP.initPlayer();
   renderer.setAnimationLoop(frame); // same as requestAnimationFrame on a monitor; the headset's frame loop in VR
   xr.libraryReady();
-  if (location.hash === '#debug') window.RD = { pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
+  if (location.hash === '#debug') window.RD = { seats, takeSeat, standUp, remoteTV, get seated() { return seated; }, get target() { return target; }, cycleChannel, pads, guns, aimGun, setTVScale, tvMaxScale, driveEmus, renderer, xr, shelf, applyLite, perfLOD: () => shelf.update(camera.position), serialize, blowCart, get blowing() { return blowing; }, HW, plugIn, unplug, playingWith, importPackageFiles, channels: () => channels, shows: () => shows, setTVSource, renderLive, scene, camera, items, tvs, games, helper, turntable, enterSit, exitSit, powerConsole, quickPlay, controls, hold, loadLabel, createSleeve, takeRecordOut, putOnTurntable, toggleNeedle, toggleTurntable, actionsFor, pick, toggleMenu, modems, webTV, dialUp, hangUp, tvUnder, webClickAt, get sit() { return sit; }, get held() { return held; } };
 })();
